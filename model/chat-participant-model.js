@@ -1,0 +1,35 @@
+module.exports = (sequelize, DataTypes) => {
+  const ChatParticipant = sequelize.define(
+    "ChatParticipant",
+    {
+      id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true, },
+      chat_id: { type: DataTypes.INTEGER, allowNull: false, },
+      user_id: { type: DataTypes.STRING, allowNull: false, },
+      role: { type: DataTypes.ENUM("MEMBER", "ADMIN", "SUPER_ADMIN"), allowNull: false, defaultValue: "MEMBER", },
+      joined_at: { type: DataTypes.DATE, allowNull: false, defaultValue: DataTypes.NOW, },
+
+      is_muted: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, },
+      is_archived: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, },
+      is_pinned: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, },
+      pinned_until: { type: DataTypes.DATE, allowNull: true, },
+      mute_until: { type: DataTypes.DATE, allowNull: true, },
+    },
+    {
+      tableName: "chat_participants",
+      timestamps: false, // joined_at is tracked manually above
+      indexes: [
+        {
+          unique: true,
+          fields: ["chat_id", "user_id"], // a user can only be in a chat once
+        },
+      ],
+    }
+  );
+
+  ChatParticipant.associate = (models) => {
+    ChatParticipant.belongsTo(models.Chat, { foreignKey: "chat_id", onDelete: "CASCADE" });
+    ChatParticipant.belongsTo(models.User, { foreignKey: "user_id", onDelete: "CASCADE" });
+  };
+
+  return ChatParticipant;
+};
