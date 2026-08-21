@@ -5,6 +5,13 @@ const { User, Chat, ChatParticipant, Message, MessageReaction, Notification, Blo
 
 const { Op } = Sequelize;
 
+// Socket feature modules
+const { registerCallHandlers, handleCallDisconnect, } = require("./call");
+const { registerGroupCallHandlers, handleGroupCallDisconnect } = require("./group-call");
+const registerScreenShareHandlers = require("./screen-share");
+const registerWhiteboardHandlers = require("./whiteboard");
+
+
 
 async function isDirectChatBlocked(chatId, userId) {
     const chat = await Chat.findByPk(chatId, {
@@ -115,8 +122,18 @@ function initSocket(httpServer) {
         }
     });
 
+    // ============================================================
+    // CONNECTION
     io.on("connection", async (socket) => {
         const me = socket.user.phone_number;
+
+        // ============================================================
+        // REGISTER SOCKET FEATURE MODULES — EXACTLY ONCE
+
+        registerCallHandlers(io, socket);
+        registerGroupCallHandlers(io, socket);
+        registerScreenShareHandlers(io, socket);
+        registerWhiteboardHandlers(io, socket);
 
         try {
             // Personal room — lets the server reach this user by phone_number
@@ -136,7 +153,6 @@ function initSocket(httpServer) {
                 await User.update({ is_online: true }, { where: { phone_number: me } });
                 io.emit("userOnline", { userId: me });
             }
-
 
             // Auto deliver pending messages when this user reconnects
             const myChatIds = memberships.map((m) => m.chat_id);
@@ -174,6 +190,7 @@ function initSocket(httpServer) {
             socket.emit("errorEvent", { error: err.message });
         }
 
+        // ============================================================
         // join → explicitly join a chat room (e.g. right after creating a new
         // conversation, so you don't have to reconnect to start receiving it)
         socket.on("join", async ({ chat_id }) => {
@@ -189,7 +206,8 @@ function initSocket(httpServer) {
         });
 
 
-
+        // ============================================================
+        // SEND MESSAGE
         socket.on("sendMessage",
             async ({ chat_id, type, content, reply_to_id, mentions, }) => {
                 try {
@@ -232,7 +250,6 @@ function initSocket(httpServer) {
 
                     // ------------------------------------------------
                     // VALIDATE REPLY
-
                     if (reply_to_id) {
                         const original = await Message.findOne({
                             where: { id: reply_to_id, chat_id, },
@@ -245,7 +262,6 @@ function initSocket(httpServer) {
 
                     // ------------------------------------------------
                     // CREATE MESSAGE
-
                     const message = await Message.create({
                         chat_id,
                         sender_id: me,
@@ -254,20 +270,16 @@ function initSocket(httpServer) {
                         status: "SENT",
                         reply_to_id: reply_to_id || null,
 
-                        // IMPORTANT:
-                        // Your Message model must contain `mentions`
-                        // as JSON or equivalent.
+                        // IMPORTANT:  Your Message model must contain `mentions`
                         mentions: validMentions,
                     });
 
                     // ------------------------------------------------
                     // BROADCAST MESSAGE
-
                     io.to(`chat:${chat_id}`).emit("receiveMessage", message);
 
                     // ------------------------------------------------
                     // FIND OTHER PARTICIPANTS
-
                     const otherParticipants = await ChatParticipant.findAll({
                         where: {
                             chat_id,
@@ -283,7 +295,6 @@ function initSocket(httpServer) {
 
                     // ------------------------------------------------
                     // ONLINE DELIVERY
-
                     const onlineParticipants = otherParticipants.filter(
                         (participant) => onlineUsers.has(
                             participant.user_id
@@ -307,7 +318,6 @@ function initSocket(httpServer) {
 
                     // ------------------------------------------------
                     // OFFLINE NOTIFICATIONS
-
                     const now = new Date();
 
                     const offlineParticipants = otherParticipants.filter(
@@ -321,15 +331,11 @@ function initSocket(httpServer) {
 
                     const notifyList = offlineParticipants.filter(
                         (participant) => {
-                            const isMentioned = validMentions.includes(
-                                participant.user_id
-                            );
+                            const isMentioned = validMentions.includes(participant.user_id);
 
                             const isMuted = participant.is_muted === true && (
                                 participant.mute_until === null ||
-                                new Date(
-                                    participant.mute_until
-                                ) > now
+                                new Date(participant.mute_until) > now
                             );
 
                             // Mention always overrides mute
@@ -351,9 +357,7 @@ function initSocket(httpServer) {
                         await Notification.bulkCreate(
                             notifyList.map(
                                 (participant) => {
-                                    const isMentioned = validMentions.includes(
-                                        participant.user_id
-                                    );
+                                    const isMentioned = validMentions.includes(participant.user_id);
 
                                     return {
                                         user_id: participant.user_id,
@@ -375,7 +379,6 @@ function initSocket(httpServer) {
                     }
                 } catch (err) {
                     console.error("sendMessage error:", err);
-
                     socket.emit("errorEvent", { error: err.message, });
                 }
             }
@@ -421,6 +424,8 @@ function initSocket(httpServer) {
             }
         });
 
+        // ============================================================
+        // MESSAGE SEEN
         socket.on("messageSeen", async ({ chat_id, message_id }) => {
             try {
                 if (!chat_id) {
@@ -506,10 +511,6 @@ function initSocket(httpServer) {
                 }
 
                 const message = await Message.findByPk(message_id);
-                console.log("==============");
-                console.log("Socket User :", me);
-                console.log("Message Sender :", message.sender_id);
-                console.log("Token Role :", socket.user.system_role);
 
                 if (!message) {
                     return socket.emit("errorEvent", { error: "Message not found", });
@@ -526,9 +527,6 @@ function initSocket(httpServer) {
                 const meUser = await User.findByPk(me);
                 const isOwner = message.sender_id === me;
                 const isAdmin = meUser && meUser.system_role === "SYSTEM_ADMIN";
-
-                console.log("isOwner :", isOwner);
-                console.log("isAdmin :", isAdmin);
 
                 if (!isOwner && !isAdmin) {
                     return socket.emit("errorEvent", { error: "You can only delete your own messages", });
@@ -628,22 +626,57 @@ function initSocket(httpServer) {
             }
         });
 
-        // disconnect → only flip offline once the user's last socket closes
+        // DISCONNECT → only flip offline once the user's last socket closes
+        // ============================================================
+        // Only mark offline / clean up calls when the user's LAST
+        // active socket disconnects.
+
         socket.on("disconnect", async () => {
             try {
                 const sockets = onlineUsers.get(me);
-                if (!sockets) return;
+
+                if (!sockets) {
+                    return;
+                }
 
                 sockets.delete(socket.id);
-                if (sockets.size === 0) {
-                    onlineUsers.delete(me);
-                    const lastSeen = new Date();
-                    await User.update(
-                        { is_online: false, last_seen: lastSeen },
-                        { where: { phone_number: me } }
-                    );
-                    io.emit("userOffline", { userId: me, lastSeen });
+
+                // User still has another tab/device connected
+                if (sockets.size > 0) {
+                    return;
                 }
+
+                onlineUsers.delete(me);
+
+                // ====================================================
+                // 1:1 CALL CLEANUP
+
+                await handleCallDisconnect(io, me);
+
+                // ====================================================
+                // GROUP CALL CLEANUP
+
+                handleGroupCallDisconnect(io, socket, me);
+
+                // ====================================================
+                // PRESENCE
+                const lastSeen = new Date();
+
+                await User.update(
+                    {
+                        is_online: false,
+                        last_seen: lastSeen,
+                    },
+                    {
+                        where: { phone_number: me, },
+                    }
+                );
+
+                io.emit("userOffline", {
+                    userId: me,
+                    lastSeen,
+                });
+
             } catch (err) {
                 console.error("disconnect handler error:", err.message);
             }

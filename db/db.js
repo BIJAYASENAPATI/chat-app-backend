@@ -33,7 +33,7 @@ fs.readdirSync(modelsDir)
       Sequelize.DataTypes
     );
     db[model.name] = model;
-    console.log("Loaded model:", model.name);
+    // console.log("Loaded model:", model.name);
   });
 
 // Set up associations if defined on the model

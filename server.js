@@ -24,6 +24,7 @@ const conversationRoutes = require("./router/conversation");
 const forwardRoutes = require("./router/forward");
 const notificationRoutes = require("./router/notification");
 const blockRoutes = require("./router/block");
+const callRoutes = require("./router/call");
 
 
 app.use("/auth", authRoutes);              // /auth/signup, /auth/login
@@ -36,6 +37,7 @@ app.use("/conversation", conversationRoutes);    // POST/GET /conversation, GET 
 app.use("/forward", forwardRoutes);              // POST /forward
 app.use( "/notifications", notificationRoutes);   
 app.use("/block", blockRoutes);
+app.use("/api/calls", callRoutes);
 
 
 app.get("/", (req, res) => {
