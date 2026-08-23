@@ -3,9 +3,14 @@ const router = express.Router();
 const db = require("../db/db");
 
 const { FriendRequest, User, BlockedUser, Sequelize } = db;
-
 const { Op } = Sequelize;
 const authN = require("../middleware/authN");
+
+const { strictLimiter, } = require("../middleware/rateLimiter");
+
+const validate = require("../middleware/validate");
+const validators = require("../middleware/validators");
+
 
 router.use(authN);
 
@@ -40,50 +45,53 @@ async function findExistingRelation(userA, userB) {
 
 
 // POST /friend-request → send a request
-router.post("/", async (req, res) => {
-  try {
-    const sender = req.user.phone_number;
-    const { receiver } = req.body;
+router.post("/", strictLimiter,
+  [
+    validators.userIdBody("receiver"),
+    validate,
+  ], async (req, res) => {
+    try {
+      const sender = req.user.phone_number;
+      const { receiver } = req.body;
 
-    if (!receiver) {
-      return res.status(400).json({ error: "receiver is required", });
+      if (!receiver) {
+        return res.status(400).json({ error: "receiver is required", });
+      }
+
+      if (receiver === sender) {
+        return res.status(400).json({ error: "You cannot send a friend request to yourself", });
+      }
+
+      const receiverUser = await User.findByPk(receiver);
+
+      if (!receiverUser) {
+        return res.status(404).json({ error: "Receiver not found", });
+      }
+
+      // Check block in BOTH directions
+      const blocked = await isBlockedBetween(sender, receiver);
+
+      if (blocked) {
+        return res.status(403).json({ error: "You cannot send a friend request to this user", });
+      }
+
+      const existing = await findExistingRelation(sender, receiver);
+
+      if (existing) {
+        const message = existing.status === "accepted"
+          ? "You are already friends"
+          : "A pending request already exists between you two";
+
+        return res.status(409).json({ error: message, });
+      }
+
+      const request = await FriendRequest.create({ sender, receiver, status: "pending", });
+
+      res.status(201).json({ message: "Friend request sent", data: request, });
+    } catch (error) {
+      res.status(400).json({ error: error.message, });
     }
-
-    if (receiver === sender) {
-      return res.status(400).json({ error: "You cannot send a friend request to yourself", });
-    }
-
-    const receiverUser = await User.findByPk(receiver);
-
-    if (!receiverUser) {
-      return res.status(404).json({ error: "Receiver not found", });
-    }
-
-    // Check block in BOTH directions
-    const blocked = await isBlockedBetween(sender, receiver);
-
-    if (blocked) {
-      return res.status(403).json({ error: "You cannot send a friend request to this user", });
-    }
-
-
-    const existing = await findExistingRelation(sender, receiver);
-
-    if (existing) {
-      const message = existing.status === "accepted"
-        ? "You are already friends"
-        : "A pending request already exists between you two";
-
-      return res.status(409).json({ error: message, });
-    }
-
-    const request = await FriendRequest.create({ sender, receiver, status: "pending", });
-
-    res.status(201).json({ message: "Friend request sent", data: request, });
-  } catch (error) {
-    res.status(400).json({ error: error.message, });
-  }
-});
+  });
 
 // GET /friend-request?type=incoming|outgoing|all&status=pending
 router.get("/", async (req, res) => {
@@ -119,23 +127,17 @@ router.put("/:id/accept", async (req, res) => {
     const request = await FriendRequest.findByPk(req.params.id);
 
     if (!request) {
-      return res.status(404).json({
-        error: "Friend request not found",
-      });
+      return res.status(404).json({ error: "Friend request not found", });
     }
 
     // Only receiver can accept
     if (request.receiver !== req.user.phone_number) {
-      return res.status(403).json({
-        error: "Only the receiver can accept this request",
-      });
+      return res.status(403).json({ error: "Only the receiver can accept this request", });
     }
 
     // Only pending requests can be accepted
     if (request.status !== "pending") {
-      return res.status(400).json({
-        error: `Request is already ${request.status}`,
-      });
+      return res.status(400).json({ error: `Request is already ${request.status}`, });
     }
 
     // Check block relationship in BOTH directions
@@ -145,26 +147,18 @@ router.put("/:id/accept", async (req, res) => {
     );
 
     if (blocked) {
-      return res.status(403).json({
-        error:
-          "You cannot accept this friend request because one of you has blocked the other",
-      });
+      return res.status(403).json({ error: "You cannot accept this friend request because one of you has blocked the other", });
     }
 
     // Accept request
     request.status = "accepted";
     await request.save();
 
-    res.status(200).json({
-      message: "Friend request accepted",
-      data: request,
-    });
+    res.status(200).json({ message: "Friend request accepted", data: request, });
   } catch (error) {
     console.error("Accept friend request error:", error);
 
-    res.status(500).json({
-      error: error.message,
-    });
+    res.status(500).json({ error: error.message, });
   }
 });
 

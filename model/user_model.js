@@ -28,6 +28,8 @@ module.exports = (sequelize, DataTypes) => {
         },
       },
       system_role: { type: DataTypes.ENUM("USER", "SYSTEM_ADMIN"), defaultValue: "USER", },
+      is_active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true, },
+      
     },
     {
       tableName: "users",

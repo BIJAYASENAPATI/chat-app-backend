@@ -2,7 +2,7 @@ const crypto = require("crypto");
 
 const { relayToUser, markBusy, clearBusy, isBusy } = require("../utils/call-helper");
 
-const { User, Chat, Call, } = require("../db/db");
+const { User, Chat, Call, Notification, } = require("../db/db");
 
 
 // ============================================================
@@ -114,6 +114,16 @@ async function finalizeCallRow(call, status) {
             { where: { id: call.dbId, }, }
         );
 
+        if (status === "MISSED") {
+
+            await createMissedCallNotification({
+                calleeId: call.callee,
+                callerId: call.caller,
+                chatId: call.chatId,
+                callDbId: call.dbId,
+            });
+        }
+
     } catch (err) {
         console.error("finalizeCallRow error:", err.message);
     }
@@ -201,6 +211,8 @@ function registerCallHandlers(io, socket) {
                     me,
                     to
                 );
+
+                const callId = crypto.randomUUID();
 
                 const dbCall = await Call.create({
                     caller_id: me,
@@ -520,6 +532,32 @@ function registerCallHandlers(io, socket) {
         );
     }
     );
+
+    // ============================================================
+    // MISSED CALL NOTIFICATION
+
+    async function createMissedCallNotification({
+        calleeId,
+        callerId,
+        chatId,
+        callDbId,
+    }) {
+        try {
+            const caller = await User.findByPk(callerId);
+
+            await Notification.create({
+                user_id: calleeId,
+                type: "MISSED_CALL",
+                chat_id: chatId || null,
+                call_id: callDbId || null,
+                body: `Missed call from ${caller?.display_name || callerId}`,
+                is_read: false,
+            });
+
+        } catch (error) {
+            console.error("createMissedCallNotification error:", error.message);
+        }
+    }
 
     // ========================================================
     // END CALL

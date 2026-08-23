@@ -9,9 +9,7 @@ const { Op } = Sequelize;
 const { registerCallHandlers, handleCallDisconnect, } = require("./call");
 const { registerGroupCallHandlers, handleGroupCallDisconnect } = require("./group-call");
 const registerScreenShareHandlers = require("./screen-share");
-const registerWhiteboardHandlers = require("./whiteboard");
-
-
+const { registerWhiteboardHandlers, handleWhiteboardDisconnect, } = require("./whiteboard");
 
 async function isDirectChatBlocked(chatId, userId) {
     const chat = await Chat.findByPk(chatId, {
@@ -95,7 +93,6 @@ async function validateMentions(chatId, mentions) {
 
     return uniqueMentions;
 }
-
 
 function initSocket(httpServer) {
     const io = new Server(httpServer, {
@@ -204,7 +201,6 @@ function initSocket(httpServer) {
                 socket.emit("errorEvent", { error: err.message });
             }
         });
-
 
         // ============================================================
         // SEND MESSAGE
@@ -383,7 +379,6 @@ function initSocket(httpServer) {
                 }
             }
         );
-
 
         // typing → notify everyone else in the chat room that you're typing
         socket.on("typing", async ({ chat_id }) => {
@@ -650,13 +645,15 @@ function initSocket(httpServer) {
 
                 // ====================================================
                 // 1:1 CALL CLEANUP
-
                 await handleCallDisconnect(io, me);
 
                 // ====================================================
                 // GROUP CALL CLEANUP
-
                 handleGroupCallDisconnect(io, socket, me);
+
+                // ====================================================
+                // WHITEBOARD CLEANUP
+                handleWhiteboardDisconnect( me );
 
                 // ====================================================
                 // PRESENCE

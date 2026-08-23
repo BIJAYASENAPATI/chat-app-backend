@@ -2,14 +2,18 @@ const express = require("express");
 const router = express.Router();
 
 const { PassThrough } = require("stream");
-
+const path = require("path");
 const { Chat, Message, MessageReaction, User, ChatParticipant, Notification, BlockedUser, Sequelize, } = require("../db/db");
-
 const { Op } = Sequelize;
 
 const authN = require("../middleware/authN");
 const uploadMedia = require("../middleware/uploadMedia");
 const cloudinary = require("../config/cloudinary");
+
+const { body, query, param } = require("express-validator");
+const validate = require("../middleware/validate");
+const validators = require("../middleware/validators");
+
 
 // All routes below require a valid token
 router.use(authN);
@@ -176,7 +180,18 @@ function uploadBufferToCloudinary(buffer, folder, mimetype) {
 
 
 // Determine message type from MIME
-function messageTypeFromMime(mimetype) {
+// If the client sends application/octet-stream,
+// fall back to the validated file extension.
+function messageTypeFromFile(file) {
+
+  const mimetype =
+    (file.mimetype || "").toLowerCase();
+
+  const extension =
+    path.extname(file.originalname || "").toLowerCase();
+
+
+  // Normal MIME detection
   if (mimetype.startsWith("image/")) {
     return "IMAGE";
   }
@@ -186,6 +201,46 @@ function messageTypeFromMime(mimetype) {
   }
 
   if (mimetype.startsWith("audio/")) {
+    return "AUDIO";
+  }
+
+  if (mimetype === "application/pdf") {
+    return "DOCUMENT";
+  }
+
+
+  // Fallback for application/octet-stream
+
+  if (
+    [
+      ".jpg",
+      ".jpeg",
+      ".png",
+      ".gif",
+      ".webp",
+    ].includes(extension)
+  ) {
+    return "IMAGE";
+  }
+
+  if (
+    [
+      ".mp4",
+      ".mov",
+      ".webm",
+    ].includes(extension)
+  ) {
+    return "VIDEO";
+  }
+
+  if (
+    [
+      ".mp3",
+      ".wav",
+      ".ogg",
+      ".m4a",
+    ].includes(extension)
+  ) {
     return "AUDIO";
   }
 
@@ -261,7 +316,7 @@ router.post("/upload", uploadMedia.single("file"), async (req, res) => {
       }
     }
 
-    const type = messageTypeFromMime(req.file.mimetype);
+    const type = messageTypeFromFile(req.file);
 
     // Upload file to Cloudinary
     const result = await uploadBufferToCloudinary(req.file.buffer, "chat-app/messages", req.file.mimetype);
@@ -299,144 +354,148 @@ router.post("/upload", uploadMedia.single("file"), async (req, res) => {
 
 // POST /api/messages
 // Send TEXT message through REST
-router.post("/", async (req, res) => {
-  try {
-    const { chat_id, type, content, reply_to_id, mentions, } = req.body;
+router.post("/",
+  [
+    validators.chatIdBody("chat_id"),
+    validators.messageContent("content"),
 
-    // Validate request
-    if (!chat_id || !content) {
-      return res.status(400).json({ error: "chat_id and content are required", });
-    }
+    body("type")
+      .optional()
+      .isIn([
+        "TEXT",
+        "IMAGE",
+        "VIDEO",
+        "AUDIO",
+        "DOCUMENT",
+      ])
+      .withMessage("Invalid message type"),
 
-    // Check sender membership
-    const allowed = await isParticipant(
-      chat_id, req.user.phone_number
-    );
+    body("reply_to_id")
+      .optional({ nullable: true })
+      .isInt({ min: 1 })
+      .withMessage(
+        "reply_to_id must be a positive integer"
+      ),
 
-    if (!allowed) {
-      return res.status(403).json({ error: "You are not a participant of this chat", });
-    }
-
-    // Validate mentions
-    let validMentions = [];
-
+    validate,
+  ], async (req, res) => {
     try {
-      validMentions = await validateMentions(
-        chat_id, mentions
+      const { chat_id, type, content, reply_to_id, mentions, } = req.body;
+
+      // Check sender membership
+      const allowed = await isParticipant(
+        chat_id, req.user.phone_number
       );
-    } catch (error) {
-      return res.status(400).json({ error: error.message, });
-    }
 
-    // BLOCK CHECK
-    // DIRECT → blocked = cannot send
-    // GROUP  → blocking does not matter
-    const blocked = await isDirectChatBlocked(
-      chat_id, req.user.phone_number
-    );
+      if (!allowed) {
+        return res.status(403).json({ error: "You are not a participant of this chat", });
+      }
 
-    if (blocked) {
-      return res.status(403).json({ error: "You cannot message this user", });
-    }
+      // Validate mentions
+      let validMentions = [];
 
-    // Validate reply message
-    if (reply_to_id) {
-      const original = await Message.findOne({
-        where: { id: reply_to_id, chat_id, },
+      try {
+        validMentions = await validateMentions(
+          chat_id, mentions
+        );
+      } catch (error) {
+        return res.status(400).json({ error: error.message, });
+      }
+
+      // BLOCK CHECK
+      // DIRECT → blocked = cannot send
+      // GROUP  → blocking does not matter
+      const blocked = await isDirectChatBlocked(
+        chat_id, req.user.phone_number
+      );
+
+      if (blocked) {
+        return res.status(403).json({ error: "You cannot message this user", });
+      }
+
+      // Validate reply message
+      if (reply_to_id) {
+        const original = await Message.findOne({
+          where: { id: reply_to_id, chat_id, },
+        });
+
+        if (!original) {
+          return res.status(400).json({ error: "reply_to_id does not belong to this chat", });
+        }
+      }
+
+      // Create message
+      const message = await Message.create({
+        chat_id,
+        sender_id: req.user.phone_number,
+        type: type || "TEXT",
+        content,
+        status: "SENT",
+        reply_to_id: reply_to_id || null,
+        mentions: validMentions,
       });
 
-      if (!original) {
-        return res.status(400).json({ error: "reply_to_id does not belong to this chat", });
-      }
+      // Notification for offline recipients
+      await createOfflineNotifications({
+        chatId: chat_id,
+        messageId: message.id,
+        senderId: req.user.phone_number,
+        senderName: req.user.display_name || req.user.phone_number,
+        mentions: validMentions,
+      });
+
+      return res.status(201).json({ message: "Message sent", data: message, });
+
+    } catch (error) {
+      console.error("Send message error:", error);
+      return res.status(400).json({ error: error.message, });
     }
-
-    // Create message
-    const message = await Message.create({
-      chat_id,
-      sender_id: req.user.phone_number,
-      type: type || "TEXT",
-      content,
-      status: "SENT",
-      reply_to_id: reply_to_id || null,
-      mentions: validMentions,
-    });
-
-    // Notification for offline recipients
-    await createOfflineNotifications({
-      chatId: chat_id,
-      messageId: message.id,
-      senderId: req.user.phone_number,
-      senderName: req.user.display_name || req.user.phone_number,
-      mentions: validMentions,
-    });
-
-    return res.status(201).json({ message: "Message sent", data: message, });
-
-  } catch (error) {
-    console.error("Send message error:", error);
-
-    return res.status(400).json({ error: error.message, });
-  }
-});
+  });
 
 
-// GET /api/messages?chat_id=...
 // Get messages for a chat
-router.get("/", async (req, res) => {
-  try {
-    const { chat_id } = req.query;
+router.get("/",
+  [
+    query("chat_id")
+      .isInt({ min: 1 })
+      .withMessage(
+        "chat_id must be a positive integer"
+      ),
 
-    if (!chat_id) {
-      return res.status(400).json({ error: "chat_id query param is required", });
-    }
+    query("limit")
+      .optional()
+      .isInt({
+        min: 1,
+        max: 100,
+      })
+      .withMessage(
+        "limit must be between 1 and 100"
+      ),
 
-    const allowed = await isParticipant(chat_id, req.user.phone_number);
+    query("offset")
+      .optional()
+      .isInt({ min: 0 })
+      .withMessage(
+        "offset must be 0 or greater"
+      ),
 
-    if (!allowed) {
-      return res.status(403).json({ error: "You are not a participant of this chat", });
-    }
+    validate,
+  ], async (req, res) => {
+    try {
+      const { chat_id } = req.query;
 
-    const limit = Math.min(parseInt(req.query.limit) || 50, 100);
-    const offset = parseInt(req.query.offset) || 0;
+      const allowed = await isParticipant(chat_id, req.user.phone_number);
 
-    const messages = await Message.findAll({
-      where: { chat_id, },
+      if (!allowed) {
+        return res.status(403).json({ error: "You are not a participant of this chat", });
+      }
 
-      include: [
-        {
-          model: User,
-          as: "sender",
-          attributes: ["phone_number", "display_name", "avatar_url",],
-        },
+      const limit = Math.min(parseInt(req.query.limit) || 50, 100);
+      const offset = parseInt(req.query.offset) || 0;
 
-        { model: Message, as: "repliedMessage", },
+      const messages = await Message.findAll({
+        where: { chat_id, },
 
-        {
-          model: MessageReaction,
-          as: "reactions",
-          include: [
-            { model: User, attributes: ["phone_number", "display_name",], },
-          ],
-        },
-      ],
-
-      order: [["created_at", "DESC"],],
-      limit, offset,
-    });
-
-    res.status(200).json(messages.map(maskDeleted));
-
-  } catch (error) {
-    res.status(500).json({ error: error.message, });
-  }
-});
-
-
-// GET /api/messages/:id
-router.get("/:id", async (req, res) => {
-  try {
-    const message = await Message.findByPk(req.params.id,
-      {
         include: [
           {
             model: User,
@@ -454,160 +513,219 @@ router.get("/:id", async (req, res) => {
             ],
           },
         ],
+
+        order: [["created_at", "DESC"],],
+        limit, offset,
+      });
+
+      res.status(200).json(messages.map(maskDeleted));
+
+    } catch (error) {
+      res.status(500).json({ error: error.message, });
+    }
+  });
+
+
+// GET /api/messages/:id
+router.get("/:id",
+  [
+    validators.idParam("id"),
+    validate,
+  ], async (req, res) => {
+    try {
+      const message = await Message.findByPk(req.params.id,
+        {
+          include: [
+            {
+              model: User,
+              as: "sender",
+              attributes: ["phone_number", "display_name", "avatar_url",],
+            },
+
+            { model: Message, as: "repliedMessage", },
+
+            {
+              model: MessageReaction,
+              as: "reactions",
+              include: [
+                { model: User, attributes: ["phone_number", "display_name",], },
+              ],
+            },
+          ],
+        }
+      );
+
+      if (!message) {
+        return res.status(404).json({ error: "Message not found", });
       }
-    );
 
-    if (!message) {
-      return res.status(404).json({ error: "Message not found", });
+      const allowed = await isParticipant(message.chat_id, req.user.phone_number);
+
+      if (!allowed) {
+        return res.status(403).json({ error: "You are not a participant of this chat", });
+      }
+
+      res.status(200).json(maskDeleted(message));
+
+    } catch (error) {
+      res.status(500).json({ error: error.message, });
     }
-
-    const allowed = await isParticipant(message.chat_id, req.user.phone_number);
-
-    if (!allowed) {
-      return res.status(403).json({ error: "You are not a participant of this chat", });
-    }
-
-    res.status(200).json(maskDeleted(message));
-
-  } catch (error) {
-    res.status(500).json({ error: error.message, });
-  }
-});
+  });
 
 
 // PATCH /api/messages/:id/status
-router.patch("/:id/status", async (req, res) => {
-  try {
-    const { status } = req.body;
+router.patch("/:id/status",
+  [
+    validators.idParam("id"),
 
-    if (
-      !["SENT", "DELIVERED", "READ"].includes(status)
-    ) {
-      return res.status(400).json({ error: "Invalid status", });
+    body("status")
+      .isIn([
+        "SENT",
+        "DELIVERED",
+        "READ",
+      ])
+      .withMessage("Invalid status"),
+
+    validate,
+  ], async (req, res) => {
+    try {
+      const { status } = req.body;
+
+      const message = await Message.findByPk(req.params.id);
+
+      if (!message) {
+        return res.status(404).json({ error: "Message not found", });
+      }
+
+      const allowed = await isParticipant(message.chat_id, req.user.phone_number);
+
+      if (!allowed) {
+        return res.status(403).json({ error: "You are not a participant of this chat", });
+      }
+
+      message.status = status;
+      await message.save();
+      res.status(200).json({ message: "Status updated", data: message, });
+
+    } catch (error) {
+      res.status(500).json({ error: error.message, });
     }
-
-    const message = await Message.findByPk(req.params.id);
-
-    if (!message) {
-      return res.status(404).json({ error: "Message not found", });
-    }
-
-    const allowed = await isParticipant(message.chat_id, req.user.phone_number);
-
-    if (!allowed) {
-      return res.status(403).json({ error: "You are not a participant of this chat", });
-    }
-
-    message.status = status;
-    await message.save();
-    res.status(200).json({ message: "Status updated", data: message, });
-
-  } catch (error) {
-    res.status(500).json({ error: error.message, });
-  }
-});
+  });
 
 
 // DELETE /api/messages/:id
-router.delete("/:id", async (req, res) => {
-  try {
-    const message = await Message.findByPk(req.params.id);
+router.delete("/:id",
+  [
+    validators.idParam("id"),
+    validate,
+  ], async (req, res) => {
+    try {
+      const message = await Message.findByPk(req.params.id);
 
-    if (!message) {
-      return res.status(404).json({ error: "Message not found", });
+      if (!message) {
+        return res.status(404).json({ error: "Message not found", });
+      }
+
+      const isOwner = message.sender_id === req.user.phone_number;
+
+      if (
+        !isOwner && req.user.system_role !== "SYSTEM_ADMIN"
+      ) {
+        return res.status(403).json({ error: "You can only delete your own messages", });
+      }
+
+      if (message.deleted_for_everyone) {
+        return res.status(200).json({ message: "Message already deleted", data: maskDeleted(message), });
+      }
+
+      message.deleted_for_everyone = true;
+      await message.save();
+
+      res.status(200).json({ message: "Message deleted for everyone", data: maskDeleted(message), });
+
+    } catch (error) {
+      res.status(500).json({ error: error.message, });
     }
-
-    const isOwner = message.sender_id === req.user.phone_number;
-
-    if (
-      !isOwner && req.user.system_role !== "SYSTEM_ADMIN"
-    ) {
-      return res.status(403).json({ error: "You can only delete your own messages", });
-    }
-
-    if (message.deleted_for_everyone) {
-      return res.status(200).json({ message: "Message already deleted", data: maskDeleted(message), });
-    }
-
-    message.deleted_for_everyone = true;
-    await message.save();
-
-    res.status(200).json({ message: "Message deleted for everyone", data: maskDeleted(message), });
-
-  } catch (error) {
-    res.status(500).json({ error: error.message, });
-  }
-});
+  });
 
 
 // POST /api/messages/:id/react
-router.post("/:id/react", async (req, res) => {
-  try {
-    const { emoji } = req.body;
+router.post("/:id/react",
+  [
+    validators.idParam("id"),
 
-    if (!emoji) {
-      return res.status(400).json({ error: "emoji is required", });
-    }
+    body("emoji")
+      .trim()
+      .notEmpty()
+      .withMessage("emoji is required"),
 
-    const message = await Message.findByPk(req.params.id);
+    validate,
+  ], async (req, res) => {
+    try {
+      const { emoji } = req.body;
 
-    if (!message) {
-      return res.status(404).json({ error: "Message not found", });
-    }
+      const message = await Message.findByPk(req.params.id);
 
-    const allowed = await isParticipant(message.chat_id, req.user.phone_number);
+      if (!message) {
+        return res.status(404).json({ error: "Message not found", });
+      }
 
-    if (!allowed) {
-      return res.status(403).json({ error: "You are not a participant of this chat", });
-    }
+      const allowed = await isParticipant(message.chat_id, req.user.phone_number);
 
-    const [reaction] = await MessageReaction.upsert({
-      message_id: message.id,
-      user_id: req.user.phone_number,
-      emoji,
-    });
+      if (!allowed) {
+        return res.status(403).json({ error: "You are not a participant of this chat", });
+      }
 
-    res.status(200).json({ message: "Reaction saved", data: reaction, });
-
-  } catch (error) {
-    res.status(400).json({ error: error.message, });
-  }
-}
-);
-
-
-// DELETE /api/messages/:id/react
-router.delete("/:id/react", async (req, res) => {
-  try {
-    const message = await Message.findByPk(req.params.id);
-
-    if (!message) {
-      return res.status(404).json({ error: "Message not found", });
-    }
-
-    const allowed = await isParticipant(message.chat_id, req.user.phone_number);
-
-    if (!allowed) {
-      return res.status(403).json({ error: "You are not a participant of this chat", });
-    }
-
-    const deleted = await MessageReaction.destroy({
-      where: {
+      const [reaction] = await MessageReaction.upsert({
         message_id: message.id,
         user_id: req.user.phone_number,
-      },
-    });
+        emoji,
+      });
 
-    if (!deleted) {
-      return res.status(404).json({ error: "You haven't reacted to this message", });
+      res.status(200).json({ message: "Reaction saved", data: reaction, });
+
+    } catch (error) {
+      res.status(400).json({ error: error.message, });
     }
-
-    res.status(200).json({ message: "Reaction removed", });
-
-  } catch (error) {
-    res.status(500).json({ error: error.message, });
   }
-}
+);
+
+// DELETE /api/messages/:id/react
+router.delete("/:id/react",
+  [
+    validators.idParam("id"),
+    validate,
+  ], async (req, res) => {
+    try {
+      const message = await Message.findByPk(req.params.id);
+
+      if (!message) {
+        return res.status(404).json({ error: "Message not found", });
+      }
+
+      const allowed = await isParticipant(message.chat_id, req.user.phone_number);
+
+      if (!allowed) {
+        return res.status(403).json({ error: "You are not a participant of this chat", });
+      }
+
+      const deleted = await MessageReaction.destroy({
+        where: {
+          message_id: message.id,
+          user_id: req.user.phone_number,
+        },
+      });
+
+      if (!deleted) {
+        return res.status(404).json({ error: "You haven't reacted to this message", });
+      }
+
+      res.status(200).json({ message: "Reaction removed", });
+
+    } catch (error) {
+      res.status(500).json({ error: error.message, });
+    }
+  }
 );
 
 // --------------------------------------------------
@@ -657,6 +775,5 @@ async function validateMentions(chatId, mentions) {
 
   return uniqueMentions;
 }
-
 
 module.exports = router;  

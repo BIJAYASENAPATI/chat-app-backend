@@ -1,0 +1,2089 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+
+    <meta charset="UTF-8">
+
+    <meta
+        name="viewport"
+        content="width=device-width, initial-scale=1.0"
+    >
+
+    <title>
+        WebRTC Video Call Test
+    </title>
+
+
+    <!--
+        Socket.IO client automatically served
+        by your Socket.IO backend.
+    -->
+
+    <script src="/socket.io/socket.io.js"></script>
+
+
+    <style>
+
+        * {
+            box-sizing: border-box;
+        }
+
+
+        body {
+
+            font-family:
+                Arial,
+                sans-serif;
+
+            margin: 0;
+
+            padding: 20px;
+
+            background: #111;
+
+            color: white;
+        }
+
+
+        h1 {
+            text-align: center;
+        }
+
+
+        .container {
+
+            max-width: 1100px;
+
+            margin: auto;
+        }
+
+
+        .form-section {
+
+            background: #222;
+
+            padding: 20px;
+
+            border-radius: 10px;
+
+            margin-bottom: 20px;
+        }
+
+
+        label {
+
+            display: block;
+
+            margin-top: 12px;
+
+            margin-bottom: 5px;
+        }
+
+
+        input,
+        textarea {
+
+            width: 100%;
+
+            padding: 10px;
+
+            border-radius: 6px;
+
+            border: 1px solid #555;
+
+            background: #111;
+
+            color: white;
+        }
+
+
+        button {
+
+            padding: 10px 18px;
+
+            margin: 5px;
+
+            border: none;
+
+            border-radius: 6px;
+
+            cursor: pointer;
+
+            font-size: 15px;
+        }
+
+
+        button:hover {
+            opacity: 0.85;
+        }
+
+
+        #connectBtn {
+            background: #2563eb;
+            color: white;
+        }
+
+
+        #callBtn {
+            background: #16a34a;
+            color: white;
+        }
+
+
+        #acceptBtn {
+            background: #22c55e;
+            color: white;
+        }
+
+
+        #rejectBtn {
+            background: #dc2626;
+            color: white;
+        }
+
+
+        #endBtn {
+            background: #dc2626;
+            color: white;
+        }
+
+
+        #micBtn,
+        #cameraBtn {
+            background: #444;
+            color: white;
+        }
+
+
+        .video-area {
+
+            position: relative;
+
+            width: 100%;
+
+            min-height: 500px;
+
+            background: #000;
+
+            border-radius: 12px;
+
+            overflow: hidden;
+        }
+
+
+        #remoteVideo {
+
+            width: 100%;
+
+            height: 500px;
+
+            object-fit: cover;
+
+            background: black;
+        }
+
+
+        #localVideo {
+
+            position: absolute;
+
+            width: 220px;
+
+            height: 160px;
+
+            right: 20px;
+
+            bottom: 20px;
+
+            object-fit: cover;
+
+            border: 2px solid white;
+
+            border-radius: 10px;
+
+            background: black;
+        }
+
+
+        .controls {
+
+            text-align: center;
+
+            margin-top: 15px;
+        }
+
+
+        .status-box {
+
+            background: #222;
+
+            padding: 15px;
+
+            margin-top: 20px;
+
+            border-radius: 8px;
+        }
+
+
+        .remote-state {
+
+            margin-top: 10px;
+
+            color: #ccc;
+        }
+
+
+        #status {
+
+            font-weight: bold;
+
+            word-break: break-word;
+        }
+
+
+        #callInfo {
+
+            margin-top: 10px;
+
+            color: #aaa;
+        }
+
+    </style>
+
+</head>
+
+
+<body>
+
+<div class="container">
+
+
+    <h1>
+        WebRTC 1-to-1 Video Call Test
+    </h1>
+
+
+    <!-- ==================================================== -->
+    <!-- AUTH / USER INFORMATION -->
+    <!-- ==================================================== -->
+
+    <div class="form-section">
+
+
+        <label for="token">
+            JWT Token
+        </label>
+
+
+        <textarea
+            id="token"
+            rows="5"
+            placeholder="Paste fresh JWT token"
+        ></textarea>
+
+
+        <label for="myPhone">
+            My Phone Number
+        </label>
+
+
+        <input
+            id="myPhone"
+            type="text"
+            placeholder="+919876543210"
+        >
+
+
+        <label for="targetPhone">
+            Other User Phone Number
+        </label>
+
+
+        <input
+            id="targetPhone"
+            type="text"
+            placeholder="+91111111100"
+        >
+
+
+        <br><br>
+
+
+        <button id="connectBtn">
+            Connect Socket
+        </button>
+
+
+        <button id="mediaBtn">
+            Test Camera + Microphone
+        </button>
+
+
+    </div>
+
+
+
+    <!-- ==================================================== -->
+    <!-- VIDEO -->
+    <!-- ==================================================== -->
+
+    <div class="video-area">
+
+
+        <!-- REMOTE USER -->
+
+        <video
+            id="remoteVideo"
+            autoplay
+            playsinline
+        ></video>
+
+
+        <!-- LOCAL USER -->
+
+        <video
+            id="localVideo"
+            autoplay
+            muted
+            playsinline
+        ></video>
+
+
+    </div>
+
+
+
+    <!-- ==================================================== -->
+    <!-- CONTROLS -->
+    <!-- ==================================================== -->
+
+    <div class="controls">
+
+
+        <button id="callBtn">
+            📹 Video Call
+        </button>
+
+
+        <button id="acceptBtn">
+            ✅ Accept
+        </button>
+
+
+        <button id="rejectBtn">
+            ❌ Reject
+        </button>
+
+
+        <button id="micBtn">
+            🎤 Mute
+        </button>
+
+
+        <button id="cameraBtn">
+            📹 Camera Off
+        </button>
+
+
+        <button id="endBtn">
+            🔴 End Call
+        </button>
+
+
+    </div>
+
+
+
+    <!-- ==================================================== -->
+    <!-- STATUS -->
+    <!-- ==================================================== -->
+
+    <div class="status-box">
+
+
+        <div id="status">
+            Not connected
+        </div>
+
+
+        <div id="callInfo">
+            No active call
+        </div>
+
+
+        <div class="remote-state">
+
+            Remote microphone:
+
+            <span id="remoteMic">
+                Unknown
+            </span>
+
+            |
+
+            Remote camera:
+
+            <span id="remoteCamera">
+                Unknown
+            </span>
+
+        </div>
+
+
+    </div>
+
+
+</div>
+
+
+
+<script>
+
+
+// ============================================================
+// GLOBAL STATE
+// ============================================================
+
+let socket = null;
+
+let peerConnection = null;
+
+let localStream = null;
+
+let currentPeer = null;
+
+let currentCallId = null;
+
+let pendingIceCandidates = [];
+
+let micOn = true;
+
+let cameraOn = true;
+
+let callAccepted = false;
+
+
+// ============================================================
+// DOM
+// ============================================================
+
+const tokenInput =
+    document.getElementById(
+        "token"
+    );
+
+
+const myPhoneInput =
+    document.getElementById(
+        "myPhone"
+    );
+
+
+const targetPhoneInput =
+    document.getElementById(
+        "targetPhone"
+    );
+
+
+const localVideo =
+    document.getElementById(
+        "localVideo"
+    );
+
+
+const remoteVideo =
+    document.getElementById(
+        "remoteVideo"
+    );
+
+
+const statusEl =
+    document.getElementById(
+        "status"
+    );
+
+
+const callInfoEl =
+    document.getElementById(
+        "callInfo"
+    );
+
+
+const micBtn =
+    document.getElementById(
+        "micBtn"
+    );
+
+
+const cameraBtn =
+    document.getElementById(
+        "cameraBtn"
+    );
+
+
+const remoteMicEl =
+    document.getElementById(
+        "remoteMic"
+    );
+
+
+const remoteCameraEl =
+    document.getElementById(
+        "remoteCamera"
+    );
+
+
+// ============================================================
+// RTC CONFIGURATION
+// ============================================================
+
+const rtcConfiguration = {
+
+    iceServers: [
+
+        {
+
+            urls:
+                "stun:stun.l.google.com:19302",
+        },
+
+    ],
+};
+
+
+// ============================================================
+// STATUS HELPER
+// ============================================================
+
+function setStatus(message) {
+
+    console.log(
+        "[STATUS]",
+        message
+    );
+
+
+    statusEl.textContent =
+        message;
+}
+
+
+
+// ============================================================
+// LOCAL CAMERA + MICROPHONE
+// ============================================================
+
+async function getLocalMedia() {
+
+    if (localStream) {
+
+        return localStream;
+    }
+
+
+    try {
+
+        localStream =
+            await navigator
+                .mediaDevices
+                .getUserMedia({
+
+                    audio: true,
+
+                    video: true,
+
+                });
+
+
+        localVideo.srcObject =
+            localStream;
+
+
+        micOn = true;
+
+        cameraOn = true;
+
+
+        micBtn.textContent =
+            "🎤 Mute";
+
+
+        cameraBtn.textContent =
+            "📹 Camera Off";
+
+
+        console.log(
+            "Local MediaStream:",
+            localStream
+        );
+
+
+        console.log(
+            "Audio tracks:",
+            localStream.getAudioTracks()
+        );
+
+
+        console.log(
+            "Video tracks:",
+            localStream.getVideoTracks()
+        );
+
+
+        setStatus(
+            "✅ Camera + microphone ready"
+        );
+
+
+        return localStream;
+
+    } catch (error) {
+
+
+        console.error(
+            "getUserMedia error:",
+            error
+        );
+
+
+        setStatus(
+            "❌ Camera/microphone error: " +
+            error.message
+        );
+
+
+        throw error;
+    }
+}
+
+
+
+// ============================================================
+// CREATE RTCPeerConnection
+// ============================================================
+
+async function createPeerConnection() {
+
+
+    if (peerConnection) {
+
+        return peerConnection;
+    }
+
+
+    console.log(
+        "Creating RTCPeerConnection"
+    );
+
+
+    peerConnection =
+        new RTCPeerConnection(
+            rtcConfiguration
+        );
+
+
+    const stream =
+        await getLocalMedia();
+
+
+    // --------------------------------------------------------
+    // ADD LOCAL TRACKS
+    // --------------------------------------------------------
+
+    stream
+        .getTracks()
+        .forEach((track) => {
+
+
+            peerConnection.addTrack(
+                track,
+                stream
+            );
+
+
+            console.log(
+                "Added local track:",
+                track.kind
+            );
+        });
+
+
+
+    // --------------------------------------------------------
+    // REMOTE MEDIA
+    // --------------------------------------------------------
+
+    peerConnection.ontrack =
+        async (event) => {
+
+
+            console.log(
+                "REMOTE TRACK RECEIVED:",
+                event.track.kind
+            );
+
+
+            if (
+                event.streams &&
+                event.streams[0]
+            ) {
+
+
+                remoteVideo.srcObject =
+                    event.streams[0];
+
+
+                try {
+
+                    await remoteVideo.play();
+
+                } catch (error) {
+
+                    console.log(
+                        "Remote video autoplay:",
+                        error.message
+                    );
+                }
+            }
+        };
+
+
+
+    // --------------------------------------------------------
+    // LOCAL ICE CANDIDATE
+    // --------------------------------------------------------
+
+    peerConnection.onicecandidate =
+        (event) => {
+
+
+            if (
+                event.candidate &&
+                socket &&
+                currentPeer
+            ) {
+
+
+                console.log(
+                    "Sending ICE candidate"
+                );
+
+
+                socket.emit(
+                    "iceCandidate",
+                    {
+
+                        to:
+                            currentPeer,
+
+                        candidate:
+                            event.candidate,
+
+                    }
+                );
+            }
+        };
+
+
+
+    // --------------------------------------------------------
+    // ICE STATE
+    // --------------------------------------------------------
+
+    peerConnection
+        .oniceconnectionstatechange =
+        () => {
+
+
+            console.log(
+
+                "ICE state:",
+
+                peerConnection
+                    .iceConnectionState
+
+            );
+        };
+
+
+
+    // --------------------------------------------------------
+    // WEBRTC CONNECTION STATE
+    // --------------------------------------------------------
+
+    peerConnection
+        .onconnectionstatechange =
+        () => {
+
+
+            const state =
+                peerConnection
+                    .connectionState;
+
+
+            console.log(
+                "WebRTC state:",
+                state
+            );
+
+
+            if (
+                state ===
+                "connected"
+            ) {
+
+
+                setStatus(
+                    "✅ WebRTC VIDEO call connected"
+                );
+
+
+                callInfoEl.textContent =
+                    "Active video call with " +
+                    currentPeer;
+            }
+
+
+            if (
+
+                state ===
+                "failed" ||
+
+                state ===
+                "disconnected" ||
+
+                state ===
+                "closed"
+
+            ) {
+
+
+                console.log(
+                    "Peer connection:",
+                    state
+                );
+            }
+        };
+
+
+    return peerConnection;
+}
+
+
+
+// ============================================================
+// ADD QUEUED ICE CANDIDATES
+// ============================================================
+
+async function flushIceCandidates() {
+
+
+    if (
+
+        !peerConnection ||
+
+        !peerConnection
+            .remoteDescription
+
+    ) {
+
+        return;
+    }
+
+
+    for (
+        const candidate
+        of pendingIceCandidates
+    ) {
+
+
+        try {
+
+
+            await peerConnection
+                .addIceCandidate(
+                    candidate
+                );
+
+
+        } catch (error) {
+
+
+            console.error(
+                "Queued ICE error:",
+                error
+            );
+        }
+    }
+
+
+    pendingIceCandidates =
+        [];
+}
+
+
+
+// ============================================================
+// CONNECT SOCKET
+// ============================================================
+
+document
+    .getElementById(
+        "connectBtn"
+    )
+    .addEventListener(
+        "click",
+        () => {
+
+
+            if (
+                socket &&
+                socket.connected
+            ) {
+
+
+                setStatus(
+                    "Socket already connected"
+                );
+
+
+                return;
+            }
+
+
+            const token =
+                tokenInput
+                    .value
+                    .trim();
+
+
+            if (!token) {
+
+
+                alert(
+                    "Paste JWT token first"
+                );
+
+
+                return;
+            }
+
+
+            socket =
+                io({
+
+                    auth: {
+                        token,
+                    },
+
+                });
+
+
+
+            // =================================================
+            // SOCKET CONNECTED
+            // =================================================
+
+            socket.on(
+                "connect",
+                () => {
+
+
+                    console.log(
+                        "Socket connected:",
+                        socket.id
+                    );
+
+
+                    setStatus(
+                        "✅ Socket connected"
+                    );
+                }
+            );
+
+
+
+            // =================================================
+            // CONNECTION ERROR
+            // =================================================
+
+            socket.on(
+                "connect_error",
+                (error) => {
+
+
+                    console.error(
+                        "Socket connection error:",
+                        error
+                    );
+
+
+                    setStatus(
+                        "❌ Socket error: " +
+                        error.message
+                    );
+                }
+            );
+
+
+
+            // =================================================
+            // INCOMING CALL
+            // =================================================
+
+            socket.on(
+                "incomingCall",
+                (data) => {
+
+
+                    console.log(
+                        "incomingCall:",
+                        data
+                    );
+
+
+                    currentPeer =
+                        data.from;
+
+
+                    currentCallId =
+                        data.callId;
+
+
+                    targetPhoneInput.value =
+                        data.from;
+
+
+                    callAccepted =
+                        false;
+
+
+                    callInfoEl.textContent =
+                        "Incoming " +
+                        data.callType +
+                        " call from " +
+                        data.from;
+
+
+                    setStatus(
+                        "📹 Incoming VIDEO call"
+                    );
+                }
+            );
+
+
+
+            // =================================================
+            // CALL ACCEPTED
+            //
+            // CALLER creates OFFER here.
+            // =================================================
+
+            socket.on(
+                "acceptCall",
+                async (data) => {
+
+
+                    console.log(
+                        "acceptCall:",
+                        data
+                    );
+
+
+                    currentPeer =
+                        data.from;
+
+
+                    currentCallId =
+                        data.callId;
+
+
+                    callAccepted =
+                        true;
+
+
+                    try {
+
+
+                        const pc =
+                            await createPeerConnection();
+
+
+                        const offer =
+                            await pc.createOffer();
+
+
+                        await pc
+                            .setLocalDescription(
+                                offer
+                            );
+
+
+                        console.log(
+                            "REAL WebRTC offer:",
+                            pc.localDescription
+                        );
+
+
+                        socket.emit(
+                            "webrtcOffer",
+                            {
+
+                                to:
+                                    currentPeer,
+
+                                offer:
+                                    pc.localDescription,
+
+                            }
+                        );
+
+
+                        setStatus(
+                            "✅ Accepted - WebRTC offer sent"
+                        );
+
+
+                    } catch (error) {
+
+
+                        console.error(
+                            "createOffer error:",
+                            error
+                        );
+                    }
+                }
+            );
+
+
+
+            // =================================================
+            // RECEIVE OFFER
+            // =================================================
+
+            socket.on(
+                "webrtcOffer",
+                async (data) => {
+
+
+                    console.log(
+                        "Received WebRTC offer:",
+                        data
+                    );
+
+
+                    currentPeer =
+                        data.from;
+
+
+                    currentCallId =
+                        data.callId;
+
+
+                    callAccepted =
+                        true;
+
+
+                    try {
+
+
+                        const pc =
+                            await createPeerConnection();
+
+
+                        await pc
+                            .setRemoteDescription(
+                                data.offer
+                            );
+
+
+                        await flushIceCandidates();
+
+
+                        const answer =
+                            await pc.createAnswer();
+
+
+                        await pc
+                            .setLocalDescription(
+                                answer
+                            );
+
+
+                        console.log(
+                            "REAL WebRTC answer:",
+                            pc.localDescription
+                        );
+
+
+                        socket.emit(
+                            "webrtcAnswer",
+                            {
+
+                                to:
+                                    currentPeer,
+
+                                answer:
+                                    pc.localDescription,
+
+                            }
+                        );
+
+
+                        setStatus(
+                            "✅ WebRTC answer sent"
+                        );
+
+
+                    } catch (error) {
+
+
+                        console.error(
+                            "Offer handling error:",
+                            error
+                        );
+
+
+                        setStatus(
+                            "❌ Offer error: " +
+                            error.message
+                        );
+                    }
+                }
+            );
+
+
+
+            // =================================================
+            // RECEIVE ANSWER
+            // =================================================
+
+            socket.on(
+                "webrtcAnswer",
+                async (data) => {
+
+
+                    console.log(
+                        "Received WebRTC answer:",
+                        data
+                    );
+
+
+                    if (!peerConnection) {
+
+
+                        console.error(
+                            "No peerConnection"
+                        );
+
+
+                        return;
+                    }
+
+
+                    try {
+
+
+                        await peerConnection
+                            .setRemoteDescription(
+                                data.answer
+                            );
+
+
+                        await flushIceCandidates();
+
+
+                        setStatus(
+                            "✅ WebRTC answer received"
+                        );
+
+
+                    } catch (error) {
+
+
+                        console.error(
+                            "Answer error:",
+                            error
+                        );
+                    }
+                }
+            );
+
+
+
+            // =================================================
+            // RECEIVE ICE
+            // =================================================
+
+            socket.on(
+                "iceCandidate",
+                async (data) => {
+
+
+                    console.log(
+                        "Received ICE candidate:",
+                        data.candidate
+                    );
+
+
+                    if (!data.candidate) {
+
+                        return;
+                    }
+
+
+                    if (
+
+                        !peerConnection ||
+
+                        !peerConnection
+                            .remoteDescription
+
+                    ) {
+
+
+                        console.log(
+                            "Queue ICE candidate"
+                        );
+
+
+                        pendingIceCandidates
+                            .push(
+                                data.candidate
+                            );
+
+
+                        return;
+                    }
+
+
+                    try {
+
+
+                        await peerConnection
+                            .addIceCandidate(
+                                data.candidate
+                            );
+
+
+                    } catch (error) {
+
+
+                        console.error(
+                            "ICE candidate error:",
+                            error
+                        );
+                    }
+                }
+            );
+
+
+
+            // =================================================
+            // REMOTE MIC STATE
+            // =================================================
+
+            socket.on(
+                "toggleMic",
+                (data) => {
+
+
+                    console.log(
+                        "Remote mic state:",
+                        data
+                    );
+
+
+                    remoteMicEl.textContent =
+                        data.micOn
+                            ? "ON 🎤"
+                            : "MUTED 🔇";
+                }
+            );
+
+
+
+            // =================================================
+            // REMOTE CAMERA STATE
+            // =================================================
+
+            socket.on(
+                "toggleCamera",
+                (data) => {
+
+
+                    console.log(
+                        "Remote camera state:",
+                        data
+                    );
+
+
+                    remoteCameraEl.textContent =
+                        data.cameraOn
+                            ? "ON 📹"
+                            : "OFF 🚫";
+                }
+            );
+
+
+
+            // =================================================
+            // REJECT CALL
+            // =================================================
+
+            socket.on(
+                "rejectCall",
+                (data) => {
+
+
+                    console.log(
+                        "Call rejected:",
+                        data
+                    );
+
+
+                    setStatus(
+                        "❌ Call rejected: " +
+                        (
+                            data.reason ||
+                            "declined"
+                        )
+                    );
+
+
+                    cleanupCall();
+                }
+            );
+
+
+
+            // =================================================
+            // END CALL
+            // =================================================
+
+            socket.on(
+                "endCall",
+                (data) => {
+
+
+                    console.log(
+                        "endCall:",
+                        data
+                    );
+
+
+                    setStatus(
+                        "🔴 Call ended by peer"
+                    );
+
+
+                    cleanupCall();
+                }
+            );
+
+
+
+            // =================================================
+            // SERVER ERROR
+            // =================================================
+
+            socket.on(
+                "errorEvent",
+                (data) => {
+
+
+                    console.error(
+                        "Server error:",
+                        data
+                    );
+
+
+                    setStatus(
+                        "❌ " +
+                        data.error
+                    );
+                }
+            );
+        }
+    );
+
+
+
+// ============================================================
+// TEST CAMERA + MICROPHONE
+// ============================================================
+
+document
+    .getElementById(
+        "mediaBtn"
+    )
+    .addEventListener(
+        "click",
+        async () => {
+
+
+            try {
+
+
+                await getLocalMedia();
+
+
+            } catch (error) {
+
+
+                console.error(
+                    error
+                );
+            }
+        }
+    );
+
+
+
+// ============================================================
+// START VIDEO CALL
+// ============================================================
+
+document
+    .getElementById(
+        "callBtn"
+    )
+    .addEventListener(
+        "click",
+        async () => {
+
+
+            if (
+
+                !socket ||
+
+                !socket.connected
+
+            ) {
+
+
+                alert(
+                    "Connect Socket first"
+                );
+
+
+                return;
+            }
+
+
+            currentPeer =
+                targetPhoneInput
+                    .value
+                    .trim();
+
+
+            if (!currentPeer) {
+
+
+                alert(
+                    "Enter target phone number"
+                );
+
+
+                return;
+            }
+
+
+            try {
+
+
+                await getLocalMedia();
+
+
+                socket.emit(
+                    "callUser",
+                    {
+
+                        to:
+                            currentPeer,
+
+                        callType:
+                            "VIDEO",
+
+                    }
+                );
+
+
+                setStatus(
+                    "📹 Calling " +
+                    currentPeer
+                );
+
+
+                callInfoEl.textContent =
+                    "Outgoing VIDEO call";
+
+
+            } catch (error) {
+
+
+                console.error(
+                    error
+                );
+            }
+        }
+    );
+
+
+
+// ============================================================
+// ACCEPT CALL
+// ============================================================
+
+document
+    .getElementById(
+        "acceptBtn"
+    )
+    .addEventListener(
+        "click",
+        async () => {
+
+
+            if (!currentPeer) {
+
+
+                alert(
+                    "No incoming call"
+                );
+
+
+                return;
+            }
+
+
+            try {
+
+
+                await getLocalMedia();
+
+
+                socket.emit(
+                    "acceptCall",
+                    {
+
+                        to:
+                            currentPeer,
+
+                    }
+                );
+
+
+                callAccepted =
+                    true;
+
+
+                setStatus(
+                    "✅ Accepting VIDEO call..."
+                );
+
+
+            } catch (error) {
+
+
+                console.error(
+                    error
+                );
+            }
+        }
+    );
+
+
+
+// ============================================================
+// REJECT CALL
+// ============================================================
+
+document
+    .getElementById(
+        "rejectBtn"
+    )
+    .addEventListener(
+        "click",
+        () => {
+
+
+            if (
+
+                !socket ||
+
+                !currentPeer
+
+            ) {
+
+                return;
+            }
+
+
+            socket.emit(
+                "rejectCall",
+                {
+
+                    to:
+                        currentPeer,
+
+                }
+            );
+
+
+            setStatus(
+                "❌ Call rejected"
+            );
+
+
+            cleanupCall();
+        }
+    );
+
+
+
+// ============================================================
+// MICROPHONE MUTE / UNMUTE
+// ============================================================
+
+micBtn.addEventListener(
+    "click",
+    () => {
+
+
+        if (!localStream) {
+
+
+            alert(
+                "Camera/microphone is not active"
+            );
+
+
+            return;
+        }
+
+
+        if (!callAccepted) {
+
+
+            alert(
+                "Accept/connect the call first"
+            );
+
+
+            return;
+        }
+
+
+        const track =
+            localStream
+                .getAudioTracks()[0];
+
+
+        if (!track) {
+
+            return;
+        }
+
+
+        micOn =
+            !micOn;
+
+
+        track.enabled =
+            micOn;
+
+
+        micBtn.textContent =
+            micOn
+                ? "🎤 Mute"
+                : "🔇 Unmute";
+
+
+        console.log(
+            "Local microphone:",
+            micOn
+        );
+
+
+        if (
+            socket &&
+            currentPeer
+        ) {
+
+
+            socket.emit(
+                "toggleMic",
+                {
+
+                    to:
+                        currentPeer,
+
+                    micOn,
+
+                }
+            );
+        }
+
+
+        setStatus(
+            micOn
+                ? "🎤 Microphone ON"
+                : "🔇 Microphone MUTED"
+        );
+    }
+);
+
+
+
+// ============================================================
+// CAMERA ON / OFF
+// ============================================================
+
+cameraBtn.addEventListener(
+    "click",
+    () => {
+
+
+        if (!localStream) {
+
+
+            alert(
+                "Camera is not active"
+            );
+
+
+            return;
+        }
+
+
+        if (!callAccepted) {
+
+
+            alert(
+                "Accept/connect the call first"
+            );
+
+
+            return;
+        }
+
+
+        const track =
+            localStream
+                .getVideoTracks()[0];
+
+
+        if (!track) {
+
+            return;
+        }
+
+
+        cameraOn =
+            !cameraOn;
+
+
+        track.enabled =
+            cameraOn;
+
+
+        cameraBtn.textContent =
+            cameraOn
+                ? "📹 Camera Off"
+                : "🚫 Camera On";
+
+
+        console.log(
+            "Local camera:",
+            cameraOn
+        );
+
+
+        if (
+            socket &&
+            currentPeer
+        ) {
+
+
+            socket.emit(
+                "toggleCamera",
+                {
+
+                    to:
+                        currentPeer,
+
+                    cameraOn,
+
+                }
+            );
+        }
+
+
+        setStatus(
+            cameraOn
+                ? "📹 Camera ON"
+                : "🚫 Camera OFF"
+        );
+    }
+);
+
+
+
+// ============================================================
+// END CALL
+// ============================================================
+
+document
+    .getElementById(
+        "endBtn"
+    )
+    .addEventListener(
+        "click",
+        () => {
+
+
+            if (
+
+                socket &&
+
+                currentPeer
+
+            ) {
+
+
+                socket.emit(
+                    "endCall",
+                    {
+
+                        to:
+                            currentPeer,
+
+                    }
+                );
+            }
+
+
+            setStatus(
+                "🔴 Call ended"
+            );
+
+
+            cleanupCall();
+        }
+    );
+
+
+
+// ============================================================
+// CLEANUP CALL
+// ============================================================
+
+function cleanupCall() {
+
+
+    console.log(
+        "Cleaning call resources"
+    );
+
+
+    if (peerConnection) {
+
+
+        peerConnection
+            .ontrack =
+            null;
+
+
+        peerConnection
+            .onicecandidate =
+            null;
+
+
+        peerConnection
+            .close();
+
+
+        peerConnection =
+            null;
+    }
+
+
+    if (localStream) {
+
+
+        localStream
+            .getTracks()
+            .forEach(
+                (track) => {
+
+
+                    track.stop();
+
+                }
+            );
+
+
+        localStream =
+            null;
+    }
+
+
+    localVideo.srcObject =
+        null;
+
+
+    remoteVideo.srcObject =
+        null;
+
+
+    pendingIceCandidates =
+        [];
+
+
+    micOn =
+        true;
+
+
+    cameraOn =
+        true;
+
+
+    callAccepted =
+        false;
+
+
+    currentCallId =
+        null;
+
+
+    currentPeer =
+        null;
+
+
+    micBtn.textContent =
+        "🎤 Mute";
+
+
+    cameraBtn.textContent =
+        "📹 Camera Off";
+
+
+    remoteMicEl.textContent =
+        "Unknown";
+
+
+    remoteCameraEl.textContent =
+        "Unknown";
+
+
+    callInfoEl.textContent =
+        "No active call";
+}
+
+
+</script>
+
+</body>
+
+</html>

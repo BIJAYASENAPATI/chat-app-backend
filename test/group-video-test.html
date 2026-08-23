@@ -1,0 +1,1491 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+
+    <meta
+        name="viewport"
+        content="width=device-width, initial-scale=1.0"
+    >
+
+    <title>Group WebRTC Video Test</title>
+
+    <script src="/socket.io/socket.io.js"></script>
+
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            padding: 20px;
+            font-family: Arial, sans-serif;
+            background: #111;
+            color: white;
+        }
+
+        .container {
+            max-width: 1200px;
+            margin: auto;
+        }
+
+        .setup {
+            background: #222;
+            padding: 20px;
+            border-radius: 10px;
+            margin-bottom: 20px;
+        }
+
+        label {
+            display: block;
+            margin-top: 10px;
+            margin-bottom: 5px;
+        }
+
+        textarea,
+        input {
+            width: 100%;
+            padding: 10px;
+            background: #111;
+            color: white;
+            border: 1px solid #555;
+            border-radius: 6px;
+        }
+
+        button {
+            padding: 10px 16px;
+            margin: 5px;
+            border: 0;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+
+        #connectBtn {
+            background: #2563eb;
+            color: white;
+        }
+
+        #joinBtn {
+            background: #16a34a;
+            color: white;
+        }
+
+        #leaveBtn {
+            background: #dc2626;
+            color: white;
+        }
+
+        #micBtn,
+        #cameraBtn {
+            background: #444;
+            color: white;
+        }
+
+        .video-grid {
+            display: grid;
+            grid-template-columns:
+                repeat(auto-fit, minmax(280px, 1fr));
+            gap: 15px;
+            margin-top: 20px;
+        }
+
+        .video-card {
+            background: #222;
+            padding: 10px;
+            border-radius: 10px;
+        }
+
+        .video-card h3 {
+            margin: 0 0 8px;
+            font-size: 15px;
+        }
+
+        video {
+            width: 100%;
+            aspect-ratio: 16 / 9;
+            object-fit: cover;
+            background: black;
+            border-radius: 8px;
+        }
+
+        .status {
+            background: #222;
+            padding: 15px;
+            border-radius: 8px;
+            margin-top: 20px;
+        }
+
+        .controls {
+            text-align: center;
+            margin-top: 15px;
+        }
+
+        .peer-state {
+            color: #aaa;
+            font-size: 13px;
+            margin-top: 5px;
+        }
+    </style>
+</head>
+
+<body>
+
+<div class="container">
+
+    <h1>
+        Multi-user WebRTC Video Call Test
+    </h1>
+
+    <div class="setup">
+
+        <label>
+            JWT Token
+        </label>
+
+        <textarea
+            id="token"
+            rows="5"
+            placeholder="Paste fresh JWT token"
+        ></textarea>
+
+        <label>
+            My Phone Number
+        </label>
+
+        <input
+            id="myPhone"
+            placeholder="+919876543210"
+        >
+
+        <label>
+            Group Chat ID
+        </label>
+
+        <input
+            id="chatId"
+            type="number"
+            value="6"
+        >
+
+        <br><br>
+
+        <button id="connectBtn">
+            Connect Socket
+        </button>
+
+        <button id="mediaBtn">
+            Test Camera + Microphone
+        </button>
+
+        <button id="joinBtn">
+            Join Group Video Call
+        </button>
+
+    </div>
+
+
+    <div class="controls">
+
+        <button id="micBtn">
+            🎤 Mute
+        </button>
+
+        <button id="cameraBtn">
+            📹 Camera Off
+        </button>
+
+        <button id="leaveBtn">
+            🔴 Leave Call
+        </button>
+
+    </div>
+
+
+    <div class="video-grid">
+
+        <div class="video-card">
+            <h3>
+                Me
+            </h3>
+
+            <video
+                id="localVideo"
+                autoplay
+                muted
+                playsinline
+            ></video>
+
+            <div class="peer-state">
+                Local camera
+            </div>
+        </div>
+
+    </div>
+
+
+    <div
+        id="remoteVideos"
+        class="video-grid"
+    ></div>
+
+
+    <div class="status">
+
+        <strong>Status:</strong>
+
+        <span id="status">
+            Not connected
+        </span>
+
+        <br><br>
+
+        <strong>Participants:</strong>
+
+        <div id="participants">
+            None
+        </div>
+
+    </div>
+
+</div>
+
+
+<script>
+
+// ============================================================
+// STATE
+// ============================================================
+
+let socket = null;
+
+let localStream = null;
+
+let joinedCall = false;
+
+let micOn = true;
+
+let cameraOn = true;
+
+const peers = new Map();
+// remoteUserId -> RTCPeerConnection
+
+const pendingIce = new Map();
+// remoteUserId -> RTCIceCandidate[]
+
+
+// ============================================================
+// DOM
+// ============================================================
+
+const tokenInput =
+    document.getElementById("token");
+
+const chatIdInput =
+    document.getElementById("chatId");
+
+const localVideo =
+    document.getElementById("localVideo");
+
+const remoteVideos =
+    document.getElementById("remoteVideos");
+
+const statusEl =
+    document.getElementById("status");
+
+const participantsEl =
+    document.getElementById("participants");
+
+const micBtn =
+    document.getElementById("micBtn");
+
+const cameraBtn =
+    document.getElementById("cameraBtn");
+
+
+// ============================================================
+// RTC CONFIG
+// ============================================================
+
+const rtcConfig = {
+    iceServers: [
+        {
+            urls:
+                "stun:stun.l.google.com:19302"
+        }
+    ]
+};
+
+
+// ============================================================
+// HELPERS
+// ============================================================
+
+function setStatus(message) {
+    console.log("[STATUS]", message);
+    statusEl.textContent = message;
+}
+
+
+function getChatId() {
+    return Number(chatIdInput.value);
+}
+
+
+function safeId(userId) {
+    return userId
+        .replace(/\+/g, "plus")
+        .replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
+
+// ============================================================
+// GET CAMERA + MIC
+// ============================================================
+
+async function getLocalMedia() {
+
+    if (localStream) {
+        return localStream;
+    }
+
+    try {
+
+        localStream =
+            await navigator
+                .mediaDevices
+                .getUserMedia({
+                    audio: true,
+                    video: true
+                });
+
+        localVideo.srcObject =
+            localStream;
+
+        micOn = true;
+        cameraOn = true;
+
+        micBtn.textContent =
+            "🎤 Mute";
+
+        cameraBtn.textContent =
+            "📹 Camera Off";
+
+        console.log(
+            "Local stream:",
+            localStream
+        );
+
+        console.log(
+            "Audio tracks:",
+            localStream.getAudioTracks()
+        );
+
+        console.log(
+            "Video tracks:",
+            localStream.getVideoTracks()
+        );
+
+        setStatus(
+            "✅ Camera + microphone ready"
+        );
+
+        return localStream;
+
+    } catch (error) {
+
+        console.error(
+            "getUserMedia error:",
+            error
+        );
+
+        setStatus(
+            "❌ Media error: " +
+            error.message
+        );
+
+        throw error;
+    }
+}
+
+
+// ============================================================
+// CREATE REMOTE VIDEO CARD
+// ============================================================
+
+function getRemoteVideo(
+    remoteUserId
+) {
+
+    const id =
+        safeId(remoteUserId);
+
+    let video =
+        document.getElementById(
+            `video-${id}`
+        );
+
+    if (video) {
+        return video;
+    }
+
+    const card =
+        document.createElement("div");
+
+    card.className =
+        "video-card";
+
+    card.id =
+        `card-${id}`;
+
+
+    const title =
+        document.createElement("h3");
+
+    title.textContent =
+        remoteUserId;
+
+
+    video =
+        document.createElement("video");
+
+    video.id =
+        `video-${id}`;
+
+    video.autoplay = true;
+    video.playsInline = true;
+
+
+    const state =
+        document.createElement("div");
+
+    state.className =
+        "peer-state";
+
+    state.id =
+        `state-${id}`;
+
+    state.textContent =
+        "Connecting...";
+
+
+    card.appendChild(title);
+
+    card.appendChild(video);
+
+    card.appendChild(state);
+
+    remoteVideos.appendChild(card);
+
+    return video;
+}
+
+
+// ============================================================
+// CREATE PEER CONNECTION
+// ============================================================
+
+async function createPeer(
+    remoteUserId
+) {
+
+    if (peers.has(remoteUserId)) {
+        return peers.get(remoteUserId);
+    }
+
+
+    console.log(
+        "Creating peer for:",
+        remoteUserId
+    );
+
+
+    const pc =
+        new RTCPeerConnection(
+            rtcConfig
+        );
+
+
+    peers.set(
+        remoteUserId,
+        pc
+    );
+
+
+    const stream =
+        await getLocalMedia();
+
+
+    // Add BOTH audio + video tracks
+    stream
+        .getTracks()
+        .forEach((track) => {
+
+            pc.addTrack(
+                track,
+                stream
+            );
+
+            console.log(
+                `Added ${track.kind} track to ${remoteUserId}`
+            );
+        });
+
+
+    // ========================================================
+    // REMOTE AUDIO + VIDEO
+    // ========================================================
+
+    pc.ontrack =
+        async (event) => {
+
+            console.log(
+                "Remote track:",
+                remoteUserId,
+                event.track.kind
+            );
+
+
+            if (
+                !event.streams ||
+                !event.streams[0]
+            ) {
+                return;
+            }
+
+
+            const video =
+                getRemoteVideo(
+                    remoteUserId
+                );
+
+
+            video.srcObject =
+                event.streams[0];
+
+
+            try {
+
+                await video.play();
+
+            } catch (error) {
+
+                console.log(
+                    "Autoplay:",
+                    error.message
+                );
+            }
+        };
+
+
+    // ========================================================
+    // LOCAL ICE
+    // ========================================================
+
+    pc.onicecandidate =
+        (event) => {
+
+            if (!event.candidate) {
+                return;
+            }
+
+
+            socket.emit(
+                "groupIceCandidate",
+                {
+                    chat_id:
+                        getChatId(),
+
+                    to:
+                        remoteUserId,
+
+                    candidate:
+                        event.candidate
+                }
+            );
+        };
+
+
+    // ========================================================
+    // CONNECTION STATE
+    // ========================================================
+
+    pc.onconnectionstatechange =
+        () => {
+
+            const state =
+                pc.connectionState;
+
+
+            console.log(
+                `Peer ${remoteUserId}:`,
+                state
+            );
+
+
+            const el =
+                document.getElementById(
+                    `state-${safeId(remoteUserId)}`
+                );
+
+
+            if (el) {
+                el.textContent =
+                    `WebRTC: ${state}`;
+            }
+        };
+
+
+    return pc;
+}
+
+
+// ============================================================
+// FLUSH QUEUED ICE
+// ============================================================
+
+async function flushIce(
+    remoteUserId
+) {
+
+    const pc =
+        peers.get(
+            remoteUserId
+        );
+
+
+    if (
+        !pc ||
+        !pc.remoteDescription
+    ) {
+        return;
+    }
+
+
+    const list =
+        pendingIce.get(
+            remoteUserId
+        ) || [];
+
+
+    for (
+        const candidate
+        of list
+    ) {
+
+        try {
+
+            await pc.addIceCandidate(
+                candidate
+            );
+
+        } catch (error) {
+
+            console.error(
+                "Queued ICE error:",
+                error
+            );
+        }
+    }
+
+
+    pendingIce.delete(
+        remoteUserId
+    );
+}
+
+
+// ============================================================
+// CREATE OFFER
+// ============================================================
+
+async function createOfferFor(
+    remoteUserId
+) {
+
+    const pc =
+        await createPeer(
+            remoteUserId
+        );
+
+
+    const offer =
+        await pc.createOffer();
+
+
+    await pc.setLocalDescription(
+        offer
+    );
+
+
+    console.log(
+        "Offer ->",
+        remoteUserId
+    );
+
+
+    socket.emit(
+        "groupWebrtcOffer",
+        {
+            chat_id:
+                getChatId(),
+
+            to:
+                remoteUserId,
+
+            offer:
+                pc.localDescription
+        }
+    );
+}
+
+
+// ============================================================
+// SOCKET CONNECT
+// ============================================================
+
+document
+    .getElementById(
+        "connectBtn"
+    )
+    .addEventListener(
+        "click",
+        () => {
+
+            const token =
+                tokenInput
+                    .value
+                    .trim();
+
+
+            if (!token) {
+
+                alert(
+                    "Paste JWT first"
+                );
+
+                return;
+            }
+
+
+            socket =
+                io({
+                    auth: {
+                        token
+                    }
+                });
+
+
+            socket.on(
+                "connect",
+                () => {
+
+                    setStatus(
+                        "✅ Socket connected"
+                    );
+                }
+            );
+
+
+            socket.on(
+                "connect_error",
+                (error) => {
+
+                    setStatus(
+                        "❌ Socket error: " +
+                        error.message
+                    );
+                }
+            );
+
+
+            // =================================================
+            // NEWCOMER RECEIVES EXISTING USERS
+            // =================================================
+
+            socket.on(
+                "existingParticipants",
+                async (data) => {
+
+                    console.log(
+                        "existingParticipants:",
+                        data
+                    );
+
+
+                    joinedCall = true;
+
+
+                    renderParticipants(
+                        data.participants
+                    );
+
+
+                    // Newcomer initiates one peer connection
+                    // to every existing participant.
+                    for (
+                        const remoteUserId
+                        of data.participants
+                    ) {
+
+                        await createOfferFor(
+                            remoteUserId
+                        );
+                    }
+
+
+                    setStatus(
+                        "✅ Joined group video call"
+                    );
+                }
+            );
+
+
+            // =================================================
+            // EXISTING USER SEES NEW USER
+            //
+            // Do not make an offer here.
+            // Wait for newcomer's offer.
+            // =================================================
+
+            socket.on(
+                "userJoinedCall",
+                (data) => {
+
+                    console.log(
+                        "userJoinedCall:",
+                        data
+                    );
+
+
+                    addParticipant(
+                        data.userId
+                    );
+                }
+            );
+
+
+            // =================================================
+            // RECEIVE OFFER
+            // =================================================
+
+            socket.on(
+                "groupWebrtcOffer",
+                async (data) => {
+
+                    console.log(
+                        "Offer from:",
+                        data.from
+                    );
+
+
+                    try {
+
+                        const pc =
+                            await createPeer(
+                                data.from
+                            );
+
+
+                        await pc
+                            .setRemoteDescription(
+                                data.offer
+                            );
+
+
+                        await flushIce(
+                            data.from
+                        );
+
+
+                        const answer =
+                            await pc.createAnswer();
+
+
+                        await pc
+                            .setLocalDescription(
+                                answer
+                            );
+
+
+                        socket.emit(
+                            "groupWebrtcAnswer",
+                            {
+                                chat_id:
+                                    data.chat_id,
+
+                                to:
+                                    data.from,
+
+                                answer:
+                                    pc.localDescription
+                            }
+                        );
+
+                    } catch (error) {
+
+                        console.error(
+                            "Offer error:",
+                            error
+                        );
+                    }
+                }
+            );
+
+
+            // =================================================
+            // RECEIVE ANSWER
+            // =================================================
+
+            socket.on(
+                "groupWebrtcAnswer",
+                async (data) => {
+
+                    console.log(
+                        "Answer from:",
+                        data.from
+                    );
+
+
+                    const pc =
+                        peers.get(
+                            data.from
+                        );
+
+
+                    if (!pc) {
+                        return;
+                    }
+
+
+                    try {
+
+                        await pc
+                            .setRemoteDescription(
+                                data.answer
+                            );
+
+
+                        await flushIce(
+                            data.from
+                        );
+
+                    } catch (error) {
+
+                        console.error(
+                            "Answer error:",
+                            error
+                        );
+                    }
+                }
+            );
+
+
+            // =================================================
+            // RECEIVE ICE
+            // =================================================
+
+            socket.on(
+                "groupIceCandidate",
+                async (data) => {
+
+                    const pc =
+                        peers.get(
+                            data.from
+                        );
+
+
+                    if (
+                        !pc ||
+                        !pc.remoteDescription
+                    ) {
+
+                        if (
+                            !pendingIce.has(
+                                data.from
+                            )
+                        ) {
+
+                            pendingIce.set(
+                                data.from,
+                                []
+                            );
+                        }
+
+
+                        pendingIce
+                            .get(data.from)
+                            .push(
+                                data.candidate
+                            );
+
+
+                        return;
+                    }
+
+
+                    try {
+
+                        await pc.addIceCandidate(
+                            data.candidate
+                        );
+
+                    } catch (error) {
+
+                        console.error(
+                            "ICE error:",
+                            error
+                        );
+                    }
+                }
+            );
+
+
+            // =================================================
+            // USER LEFT
+            // =================================================
+
+            socket.on(
+                "userLeftCall",
+                (data) => {
+
+                    console.log(
+                        "userLeftCall:",
+                        data
+                    );
+
+
+                    removePeer(
+                        data.userId
+                    );
+                }
+            );
+
+
+            // =================================================
+            // ERROR
+            // =================================================
+
+            socket.on(
+                "errorEvent",
+                (data) => {
+
+                    console.error(
+                        data
+                    );
+
+
+                    setStatus(
+                        "❌ " +
+                        data.error
+                    );
+                }
+            );
+        }
+    );
+
+
+// ============================================================
+// TEST MEDIA
+// ============================================================
+
+document
+    .getElementById(
+        "mediaBtn"
+    )
+    .addEventListener(
+        "click",
+        async () => {
+
+            try {
+
+                await getLocalMedia();
+
+            } catch (error) {
+
+                console.error(error);
+            }
+        }
+    );
+
+
+// ============================================================
+// JOIN GROUP VIDEO CALL
+// ============================================================
+
+document
+    .getElementById(
+        "joinBtn"
+    )
+    .addEventListener(
+        "click",
+        async () => {
+
+            if (
+                !socket ||
+                !socket.connected
+            ) {
+
+                alert(
+                    "Connect socket first"
+                );
+
+                return;
+            }
+
+
+            try {
+
+                await getLocalMedia();
+
+
+                socket.emit(
+                    "joinCall",
+                    {
+                        chat_id:
+                            getChatId()
+                    }
+                );
+
+
+                setStatus(
+                    "Joining group video call..."
+                );
+
+            } catch (error) {
+
+                console.error(error);
+            }
+        }
+    );
+
+
+// ============================================================
+// MIC MUTE / UNMUTE
+// ============================================================
+
+micBtn.addEventListener(
+    "click",
+    () => {
+
+        if (!localStream) {
+            return;
+        }
+
+
+        const track =
+            localStream
+                .getAudioTracks()[0];
+
+
+        if (!track) {
+            return;
+        }
+
+
+        micOn =
+            !micOn;
+
+
+        track.enabled =
+            micOn;
+
+
+        micBtn.textContent =
+            micOn
+                ? "🎤 Mute"
+                : "🔇 Unmute";
+
+
+        setStatus(
+            micOn
+                ? "🎤 Microphone ON"
+                : "🔇 Microphone MUTED"
+        );
+    }
+);
+
+
+// ============================================================
+// CAMERA ON / OFF
+// ============================================================
+
+cameraBtn.addEventListener(
+    "click",
+    () => {
+
+        if (!localStream) {
+            return;
+        }
+
+
+        const track =
+            localStream
+                .getVideoTracks()[0];
+
+
+        if (!track) {
+            return;
+        }
+
+
+        cameraOn =
+            !cameraOn;
+
+
+        track.enabled =
+            cameraOn;
+
+
+        cameraBtn.textContent =
+            cameraOn
+                ? "📹 Camera Off"
+                : "🚫 Camera On";
+
+
+        setStatus(
+            cameraOn
+                ? "📹 Camera ON"
+                : "🚫 Camera OFF"
+        );
+    }
+);
+
+
+// ============================================================
+// LEAVE
+// ============================================================
+
+document
+    .getElementById(
+        "leaveBtn"
+    )
+    .addEventListener(
+        "click",
+        () => {
+
+            if (
+                socket &&
+                joinedCall
+            ) {
+
+                socket.emit(
+                    "leaveCall",
+                    {
+                        chat_id:
+                            getChatId()
+                    }
+                );
+            }
+
+
+            cleanupAll();
+
+
+            setStatus(
+                "Left group video call"
+            );
+        }
+    );
+
+
+// ============================================================
+// PARTICIPANTS
+// ============================================================
+
+function renderParticipants(
+    participants
+) {
+
+    participantsEl.innerHTML =
+        "";
+
+
+    if (
+        participants.length === 0
+    ) {
+
+        participantsEl.textContent =
+            "Only you";
+
+        return;
+    }
+
+
+    participants.forEach(
+        addParticipant
+    );
+}
+
+
+function addParticipant(
+    userId
+) {
+
+    const id =
+        `participant-${safeId(userId)}`;
+
+
+    if (
+        document.getElementById(id)
+    ) {
+        return;
+    }
+
+
+    if (
+        participantsEl.textContent ===
+        "Only you"
+    ) {
+
+        participantsEl.innerHTML =
+            "";
+    }
+
+
+    const div =
+        document.createElement("div");
+
+
+    div.id =
+        id;
+
+
+    div.textContent =
+        userId;
+
+
+    participantsEl.appendChild(
+        div
+    );
+}
+
+
+// ============================================================
+// REMOVE ONE USER
+// ============================================================
+
+function removePeer(
+    userId
+) {
+
+    const pc =
+        peers.get(
+            userId
+        );
+
+
+    if (pc) {
+
+        pc.close();
+
+        peers.delete(
+            userId
+        );
+    }
+
+
+    pendingIce.delete(
+        userId
+    );
+
+
+    const id =
+        safeId(userId);
+
+
+    const card =
+        document.getElementById(
+            `card-${id}`
+        );
+
+
+    if (card) {
+        card.remove();
+    }
+
+
+    const participant =
+        document.getElementById(
+            `participant-${id}`
+        );
+
+
+    if (participant) {
+        participant.remove();
+    }
+}
+
+
+// ============================================================
+// CLEANUP ALL
+// ============================================================
+
+function cleanupAll() {
+
+    for (
+        const [, pc]
+        of peers
+    ) {
+
+        pc.close();
+    }
+
+
+    peers.clear();
+
+
+    pendingIce.clear();
+
+
+    if (localStream) {
+
+        localStream
+            .getTracks()
+            .forEach(
+                track =>
+                    track.stop()
+            );
+
+
+        localStream =
+            null;
+    }
+
+
+    localVideo.srcObject =
+        null;
+
+
+    remoteVideos.innerHTML =
+        "";
+
+
+    participantsEl.textContent =
+        "None";
+
+
+    joinedCall =
+        false;
+
+
+    micOn =
+        true;
+
+
+    cameraOn =
+        true;
+
+
+    micBtn.textContent =
+        "🎤 Mute";
+
+
+    cameraBtn.textContent =
+        "📹 Camera Off";
+}
+
+</script>
+
+</body>
+</html>

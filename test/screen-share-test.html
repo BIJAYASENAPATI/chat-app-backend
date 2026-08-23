@@ -1,0 +1,1707 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>WebRTC Screen Share Test</title>
+
+    <script src="/socket.io/socket.io.js"></script>
+
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            background: #111;
+            color: white;
+            padding: 20px;
+        }
+
+        .container {
+            max-width: 1100px;
+            margin: auto;
+        }
+
+        textarea,
+        input {
+            width: 100%;
+            padding: 10px;
+            margin-bottom: 10px;
+            background: #222;
+            color: white;
+            border: 1px solid #555;
+            border-radius: 6px;
+        }
+
+        button {
+            padding: 10px 16px;
+            margin: 5px;
+            border: none;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+
+        #connectBtn {
+            background: #2563eb;
+            color: white;
+        }
+
+        #callBtn,
+        #acceptBtn {
+            background: #16a34a;
+            color: white;
+        }
+
+        #rejectBtn,
+        #endBtn {
+            background: #dc2626;
+            color: white;
+        }
+
+        #shareBtn {
+            background: #7c3aed;
+            color: white;
+        }
+
+        #stopShareBtn {
+            background: #ea580c;
+            color: white;
+        }
+
+        .videos {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 15px;
+            margin-top: 20px;
+        }
+
+        video {
+            width: 100%;
+            background: black;
+            border-radius: 8px;
+        }
+
+        .status {
+            margin-top: 20px;
+            padding: 15px;
+            background: #222;
+            border-radius: 8px;
+        }
+    </style>
+</head>
+
+<body>
+
+    <div class="container">
+
+        <h1>
+            1-to-1 WebRTC Screen Share Test
+        </h1>
+
+        <label>JWT Token</label>
+
+        <textarea id="token" rows="5" placeholder="Paste fresh JWT"></textarea>
+
+        <label>My Phone</label>
+
+        <input id="myPhone" placeholder="+919876543210">
+
+        <label>Other User Phone</label>
+
+        <input id="targetPhone" placeholder="+91111111100">
+
+        <button id="connectBtn">
+            Connect Socket
+        </button>
+
+        <button id="mediaBtn">
+            Test Camera + Mic
+        </button>
+
+        <br>
+
+        <button id="callBtn">
+            📹 Video Call
+        </button>
+
+        <button id="acceptBtn">
+            ✅ Accept
+        </button>
+
+        <button id="rejectBtn">
+            ❌ Reject
+        </button>
+
+        <button id="shareBtn">
+            🖥️ Start Screen Share
+        </button>
+
+        <button id="stopShareBtn">
+            🛑 Stop Screen Share
+        </button>
+
+        <button id="endBtn">
+            🔴 End Call
+        </button>
+
+        <div class="videos">
+
+            <div>
+                <h3>Local</h3>
+
+                <video id="localVideo" autoplay muted playsinline></video>
+            </div>
+
+            <div>
+                <h3>Remote</h3>
+
+                <video id="remoteVideo" autoplay playsinline></video>
+            </div>
+
+        </div>
+
+        <div class="status">
+            <strong>Status:</strong>
+
+            <span id="status">
+                Not connected
+            </span>
+
+            <br><br>
+
+            <strong>Remote screen sharing:</strong>
+
+            <span id="remoteShareState">
+                No
+            </span>
+        </div>
+
+    </div>
+
+
+    <script>
+
+        let socket = null;
+
+        let peerConnection = null;
+
+        let localStream = null;
+
+        let screenStream = null;
+
+        let currentPeer = null;
+
+        let pendingIce = [];
+
+        let callAccepted = false;
+
+        let sharingScreen = false;
+        // Screen-share audio mixing
+        let audioContext = null;
+        let mixedAudioDestination = null;
+        let mixedAudioTrack = null;
+
+        let micSourceNode = null;
+        let screenAudioSourceNode = null;
+
+
+        const tokenInput =
+            document.getElementById("token");
+
+        const targetPhoneInput =
+            document.getElementById("targetPhone");
+
+        const localVideo =
+            document.getElementById("localVideo");
+
+        const remoteVideo =
+            document.getElementById("remoteVideo");
+
+        const statusEl =
+            document.getElementById("status");
+
+        const remoteShareState =
+            document.getElementById("remoteShareState");
+
+
+        const rtcConfig = {
+            iceServers: [
+                {
+                    urls:
+                        "stun:stun.l.google.com:19302"
+                }
+            ]
+        };
+
+
+        function setStatus(message) {
+            console.log("[STATUS]", message);
+            statusEl.textContent = message;
+        }
+
+
+        // ============================================================
+        // LOCAL CAMERA + MIC
+        // ============================================================
+
+        async function getLocalMedia() {
+
+            if (localStream) {
+                return localStream;
+            }
+
+            localStream =
+                await navigator.mediaDevices.getUserMedia({
+                    audio: true,
+                    video: true
+                });
+
+            localVideo.srcObject =
+                localStream;
+
+            setStatus(
+                "✅ Camera + microphone ready"
+            );
+
+            return localStream;
+        }
+
+
+        // ============================================================
+        // CREATE PEER CONNECTION
+        // ============================================================
+
+        async function createPeerConnection() {
+
+            if (peerConnection) {
+                return peerConnection;
+            }
+
+            peerConnection =
+                new RTCPeerConnection(
+                    rtcConfig
+                );
+
+
+            const stream =
+                await getLocalMedia();
+
+
+            stream
+                .getTracks()
+                .forEach((track) => {
+
+                    peerConnection.addTrack(
+                        track,
+                        stream
+                    );
+                });
+
+
+            peerConnection.ontrack =
+                async (event) => {
+
+                    if (
+                        event.streams &&
+                        event.streams[0]
+                    ) {
+
+                        remoteVideo.srcObject =
+                            event.streams[0];
+
+                        try {
+                            await remoteVideo.play();
+                        } catch (error) {
+                            console.log(
+                                "Autoplay:",
+                                error.message
+                            );
+                        }
+                    }
+                };
+
+
+            peerConnection.onicecandidate =
+                (event) => {
+
+                    if (
+                        event.candidate &&
+                        currentPeer
+                    ) {
+
+                        socket.emit(
+                            "iceCandidate",
+                            {
+                                to:
+                                    currentPeer,
+
+                                candidate:
+                                    event.candidate
+                            }
+                        );
+                    }
+                };
+
+
+            peerConnection.onconnectionstatechange =
+                () => {
+
+                    console.log(
+                        "WebRTC state:",
+                        peerConnection.connectionState
+                    );
+
+                    if (
+                        peerConnection.connectionState ===
+                        "connected"
+                    ) {
+
+                        setStatus(
+                            "✅ Video call connected"
+                        );
+                    }
+                };
+
+
+            return peerConnection;
+        }
+
+
+        // ============================================================
+        // FLUSH ICE
+        // ============================================================
+
+        async function flushIce() {
+
+            if (
+                !peerConnection ||
+                !peerConnection.remoteDescription
+            ) {
+                return;
+            }
+
+
+            for (
+                const candidate
+                of pendingIce
+            ) {
+
+                await peerConnection
+                    .addIceCandidate(
+                        candidate
+                    );
+            }
+
+
+            pendingIce = [];
+        }
+
+
+        // ============================================================
+        // START SCREEN SHARE
+        // ============================================================
+
+        async function startScreenShare() {
+
+            if (!callAccepted) {
+                alert(
+                    "First establish and accept the VIDEO call"
+                );
+
+                return;
+            }
+
+
+            if (!peerConnection) {
+                alert(
+                    "No RTCPeerConnection"
+                );
+
+                return;
+            }
+
+
+            if (!localStream) {
+                alert(
+                    "Camera and microphone are not active"
+                );
+
+                return;
+            }
+
+
+            if (sharingScreen) {
+                alert(
+                    "Screen sharing is already active"
+                );
+
+                return;
+            }
+
+
+            try {
+
+                // ====================================================
+                // CAPTURE SCREEN + OPTIONAL TAB/SYSTEM AUDIO
+                // ====================================================
+
+                screenStream =
+                    await navigator
+                        .mediaDevices
+                        .getDisplayMedia({
+                            video: true,
+                            audio: true
+                        });
+
+
+                const screenVideoTrack =
+                    screenStream
+                        .getVideoTracks()[0];
+
+
+                const screenAudioTrack =
+                    screenStream
+                        .getAudioTracks()[0];
+
+
+                if (!screenVideoTrack) {
+
+                    throw new Error(
+                        "Screen video track was not captured"
+                    );
+                }
+
+
+                // ====================================================
+                // FIND EXISTING VIDEO SENDER
+                // ====================================================
+
+                const videoSender =
+                    peerConnection
+                        .getSenders()
+                        .find(
+                            sender =>
+                                sender.track &&
+                                sender.track.kind === "video"
+                        );
+
+
+                if (!videoSender) {
+
+                    screenStream
+                        .getTracks()
+                        .forEach(
+                            track =>
+                                track.stop()
+                        );
+
+
+                    screenStream =
+                        null;
+
+
+                    throw new Error(
+                        "Video sender not found"
+                    );
+                }
+
+
+                // ====================================================
+                // CAMERA -> SCREEN
+                // ====================================================
+
+                await videoSender
+                    .replaceTrack(
+                        screenVideoTrack
+                    );
+
+
+                // Show screen locally
+                localVideo.srcObject =
+                    new MediaStream([
+                        screenVideoTrack
+                    ]);
+
+
+                // ====================================================
+                // AUDIO
+                //
+                // If screen/tab audio exists:
+                //
+                // microphone +
+                // movie/tab audio
+                //       ↓
+                // mixed WebRTC audio
+                //
+                // If screen audio does NOT exist,
+                // existing microphone stays unchanged.
+                // ====================================================
+
+                let includeAudio =
+                    false;
+
+
+                const micTrack =
+                    localStream
+                        .getAudioTracks()[0];
+
+
+                if (
+                    micTrack &&
+                    screenAudioTrack
+                ) {
+
+                    try {
+
+                        // Create browser audio mixer
+                        audioContext =
+                            new (
+                                window.AudioContext ||
+                                window.webkitAudioContext
+                            )();
+
+
+                        if (
+                            audioContext.state ===
+                            "suspended"
+                        ) {
+
+                            await audioContext
+                                .resume();
+                        }
+
+
+                        mixedAudioDestination =
+                            audioContext
+                                .createMediaStreamDestination();
+
+
+                        // --------------------------------------------
+                        // MICROPHONE
+                        // --------------------------------------------
+
+                        const micStream =
+                            new MediaStream([
+                                micTrack
+                            ]);
+
+
+                        micSourceNode =
+                            audioContext
+                                .createMediaStreamSource(
+                                    micStream
+                                );
+
+
+                        micSourceNode.connect(
+                            mixedAudioDestination
+                        );
+
+
+                        // --------------------------------------------
+                        // MOVIE / TAB / SYSTEM AUDIO
+                        // --------------------------------------------
+
+                        const screenAudioStream =
+                            new MediaStream([
+                                screenAudioTrack
+                            ]);
+
+
+                        screenAudioSourceNode =
+                            audioContext
+                                .createMediaStreamSource(
+                                    screenAudioStream
+                                );
+
+
+                        screenAudioSourceNode.connect(
+                            mixedAudioDestination
+                        );
+
+
+                        // --------------------------------------------
+                        // RESULTING MIXED TRACK
+                        // --------------------------------------------
+
+                        mixedAudioTrack =
+                            mixedAudioDestination
+                                .stream
+                                .getAudioTracks()[0];
+
+
+                        const audioSender =
+                            peerConnection
+                                .getSenders()
+                                .find(
+                                    sender =>
+                                        sender.track &&
+                                        sender.track.kind === "audio"
+                                );
+
+
+                        if (
+                            audioSender &&
+                            mixedAudioTrack
+                        ) {
+
+                            await audioSender
+                                .replaceTrack(
+                                    mixedAudioTrack
+                                );
+
+
+                            includeAudio =
+                                true;
+
+
+                            console.log(
+                                "✅ Microphone + shared screen audio mixed"
+                            );
+                        }
+
+
+                    } catch (audioError) {
+
+                        console.error(
+                            "Screen audio mixing error:",
+                            audioError
+                        );
+
+
+                        // Screen sharing can continue.
+                        // User 2 will still hear the normal microphone.
+                        includeAudio =
+                            false;
+                    }
+
+                } else {
+
+                    console.log(
+                        "ℹ️ No screen/tab audio captured."
+                    );
+
+
+                    console.log(
+                        "User 2 will still hear User 1 microphone."
+                    );
+                }
+
+
+                // ====================================================
+                // STATE
+                // ====================================================
+
+                sharingScreen =
+                    true;
+
+
+                // ====================================================
+                // NOTIFY OTHER USER
+                // ====================================================
+
+                socket.emit(
+                    "startScreenShare",
+                    {
+                        to:
+                            currentPeer,
+
+                        includeAudio
+                    }
+                );
+
+
+                if (includeAudio) {
+
+                    setStatus(
+                        "🖥️ Screen sharing + microphone + shared audio"
+                    );
+
+                } else {
+
+                    setStatus(
+                        "🖥️ Screen sharing + microphone"
+                    );
+                }
+
+
+                // ====================================================
+                // BROWSER NATIVE "STOP SHARING"
+                // ====================================================
+
+                screenVideoTrack.onended =
+                    () => {
+
+                        if (sharingScreen) {
+
+                            stopScreenShare();
+                        }
+                    };
+
+
+            } catch (error) {
+
+                if (
+                    error.name ===
+                    "NotAllowedError"
+                ) {
+
+                    setStatus(
+                        "Screen share cancelled"
+                    );
+
+                    return;
+                }
+
+
+                console.error(
+                    "Screen share error:",
+                    error
+                );
+
+
+                setStatus(
+                    "❌ " +
+                    error.message
+                );
+            }
+        }
+
+
+        // ============================================================
+        // STOP SCREEN SHARE
+        // ============================================================
+
+        async function stopScreenShare() {
+
+            if (!sharingScreen) {
+                return;
+            }
+
+
+            // Mark false first so track.onended
+            // cannot call this function repeatedly.
+            sharingScreen =
+                false;
+
+
+            try {
+
+                const cameraTrack =
+                    localStream
+                        ?.getVideoTracks()[0];
+
+
+                const microphoneTrack =
+                    localStream
+                        ?.getAudioTracks()[0];
+
+
+                // ====================================================
+                // RESTORE CAMERA
+                // ====================================================
+
+                const videoSender =
+                    peerConnection
+                        ?.getSenders()
+                        .find(
+                            sender =>
+                                sender.track &&
+                                sender.track.kind === "video"
+                        );
+
+
+                if (
+                    videoSender &&
+                    cameraTrack
+                ) {
+
+                    await videoSender
+                        .replaceTrack(
+                            cameraTrack
+                        );
+                }
+
+
+                // ====================================================
+                // RESTORE ORIGINAL MICROPHONE
+                // ====================================================
+
+                const audioSender =
+                    peerConnection
+                        ?.getSenders()
+                        .find(
+                            sender =>
+                                sender.track &&
+                                sender.track.kind === "audio"
+                        );
+
+
+                if (
+                    audioSender &&
+                    microphoneTrack
+                ) {
+
+                    await audioSender
+                        .replaceTrack(
+                            microphoneTrack
+                        );
+                }
+
+
+                // ====================================================
+                // LOCAL PREVIEW -> CAMERA
+                // ====================================================
+
+                if (localStream) {
+
+                    localVideo.srcObject =
+                        localStream;
+                }
+
+
+                // ====================================================
+                // STOP SCREEN CAPTURE
+                // ====================================================
+
+                if (screenStream) {
+
+                    screenStream
+                        .getTracks()
+                        .forEach(
+                            track => {
+
+                                // Avoid recursively triggering stop
+                                track.onended =
+                                    null;
+
+
+                                track.stop();
+                            }
+                        );
+                }
+
+
+                screenStream =
+                    null;
+
+
+                // ====================================================
+                // DESTROY AUDIO MIXER
+                // ====================================================
+
+                if (micSourceNode) {
+
+                    try {
+                        micSourceNode.disconnect();
+                    } catch (_) { }
+
+                    micSourceNode =
+                        null;
+                }
+
+
+                if (screenAudioSourceNode) {
+
+                    try {
+                        screenAudioSourceNode.disconnect();
+                    } catch (_) { }
+
+                    screenAudioSourceNode =
+                        null;
+                }
+
+
+                mixedAudioTrack =
+                    null;
+
+
+                mixedAudioDestination =
+                    null;
+
+
+                if (audioContext) {
+
+                    try {
+
+                        await audioContext
+                            .close();
+
+                    } catch (_) { }
+
+
+                    audioContext =
+                        null;
+                }
+
+
+                // ====================================================
+                // NOTIFY OTHER USER
+                // ====================================================
+
+                if (
+                    socket &&
+                    currentPeer
+                ) {
+
+                    socket.emit(
+                        "stopScreenShare",
+                        {
+                            to:
+                                currentPeer
+                        }
+                    );
+                }
+
+
+                setStatus(
+                    "📹 Camera + normal microphone restored"
+                );
+
+
+            } catch (error) {
+
+                console.error(
+                    "stopScreenShare error:",
+                    error
+                );
+
+
+                setStatus(
+                    "❌ Failed to stop screen sharing: " +
+                    error.message
+                );
+            }
+        }
+
+
+        // ============================================================
+        // CONNECT SOCKET
+        // ============================================================
+
+        document
+            .getElementById("connectBtn")
+            .addEventListener(
+                "click",
+                () => {
+
+                    const token =
+                        tokenInput
+                            .value
+                            .trim();
+
+
+                    if (!token) {
+
+                        alert(
+                            "Paste JWT first"
+                        );
+
+                        return;
+                    }
+
+
+                    socket =
+                        io({
+                            auth: {
+                                token
+                            }
+                        });
+
+
+                    socket.on(
+                        "connect",
+                        () => {
+
+                            setStatus(
+                                "✅ Socket connected"
+                            );
+                        }
+                    );
+
+
+                    socket.on(
+                        "connect_error",
+                        (error) => {
+
+                            setStatus(
+                                "❌ " +
+                                error.message
+                            );
+                        }
+                    );
+
+
+                    // =================================================
+                    // INCOMING CALL
+                    // =================================================
+
+                    socket.on(
+                        "incomingCall",
+                        (data) => {
+
+                            currentPeer =
+                                data.from;
+
+
+                            targetPhoneInput.value =
+                                data.from;
+
+
+                            setStatus(
+                                "📹 Incoming VIDEO call from " +
+                                data.from
+                            );
+                        }
+                    );
+
+
+                    // =================================================
+                    // CALL ACCEPTED
+                    // Caller creates offer
+                    // =================================================
+
+                    socket.on(
+                        "acceptCall",
+                        async (data) => {
+
+                            currentPeer =
+                                data.from;
+
+
+                            callAccepted =
+                                true;
+
+
+                            const pc =
+                                await createPeerConnection();
+
+
+                            const offer =
+                                await pc.createOffer();
+
+
+                            await pc
+                                .setLocalDescription(
+                                    offer
+                                );
+
+
+                            socket.emit(
+                                "webrtcOffer",
+                                {
+                                    to:
+                                        currentPeer,
+
+                                    offer:
+                                        pc.localDescription
+                                }
+                            );
+                        }
+                    );
+
+
+                    // =================================================
+                    // OFFER
+                    // =================================================
+
+                    socket.on(
+                        "webrtcOffer",
+                        async (data) => {
+
+                            currentPeer =
+                                data.from;
+
+
+                            callAccepted =
+                                true;
+
+
+                            const pc =
+                                await createPeerConnection();
+
+
+                            await pc
+                                .setRemoteDescription(
+                                    data.offer
+                                );
+
+
+                            await flushIce();
+
+
+                            const answer =
+                                await pc.createAnswer();
+
+
+                            await pc
+                                .setLocalDescription(
+                                    answer
+                                );
+
+
+                            socket.emit(
+                                "webrtcAnswer",
+                                {
+                                    to:
+                                        currentPeer,
+
+                                    answer:
+                                        pc.localDescription
+                                }
+                            );
+                        }
+                    );
+
+
+                    // =================================================
+                    // ANSWER
+                    // =================================================
+
+                    socket.on(
+                        "webrtcAnswer",
+                        async (data) => {
+
+                            if (!peerConnection) {
+                                return;
+                            }
+
+
+                            await peerConnection
+                                .setRemoteDescription(
+                                    data.answer
+                                );
+
+
+                            await flushIce();
+                        }
+                    );
+
+
+                    // =================================================
+                    // ICE
+                    // =================================================
+
+                    socket.on(
+                        "iceCandidate",
+                        async (data) => {
+
+                            if (
+                                !peerConnection ||
+                                !peerConnection
+                                    .remoteDescription
+                            ) {
+
+                                pendingIce.push(
+                                    data.candidate
+                                );
+
+                                return;
+                            }
+
+
+                            await peerConnection
+                                .addIceCandidate(
+                                    data.candidate
+                                );
+                        }
+                    );
+
+
+                    // =================================================
+                    // REMOTE STARTED SHARING
+                    // =================================================
+
+                    socket.on(
+                        "startScreenShare",
+                        (data) => {
+
+                            console.log(
+                                "Remote started sharing:",
+                                data
+                            );
+
+
+                            if (data.includeAudio) {
+
+                                remoteShareState.textContent =
+                                    "YES 🖥️ 🔊";
+
+
+                                setStatus(
+                                    data.from +
+                                    " is sharing screen + audio"
+                                );
+
+                            } else {
+
+                                remoteShareState.textContent =
+                                    "YES 🖥️";
+
+
+                                setStatus(
+                                    data.from +
+                                    " is sharing their screen"
+                                );
+                            }
+                        }
+                    );
+
+
+                    // =================================================
+                    // REMOTE STOPPED SHARING
+                    // =================================================
+
+                    socket.on(
+                        "stopScreenShare",
+                        (data) => {
+
+                            console.log(
+                                "Remote stopped sharing:",
+                                data
+                            );
+
+
+                            remoteShareState.textContent =
+                                "No";
+
+
+                            setStatus(
+                                data.from +
+                                " stopped screen sharing"
+                            );
+                        }
+                    );
+
+
+                    // =================================================
+                    // REJECT
+                    // =================================================
+
+                    socket.on(
+                        "rejectCall",
+                        (data) => {
+
+                            setStatus(
+                                "❌ Call rejected: " +
+                                (
+                                    data.reason ||
+                                    "declined"
+                                )
+                            );
+
+
+                            cleanup();
+                        }
+                    );
+
+
+                    // =================================================
+                    // END
+                    // =================================================
+
+                    socket.on(
+                        "endCall",
+                        () => {
+
+                            setStatus(
+                                "🔴 Call ended by peer"
+                            );
+
+
+                            cleanup();
+                        }
+                    );
+
+
+                    // =================================================
+                    // ERROR
+                    // =================================================
+
+                    socket.on(
+                        "errorEvent",
+                        (data) => {
+
+                            console.error(
+                                data
+                            );
+
+
+                            setStatus(
+                                "❌ " +
+                                data.error
+                            );
+                        }
+                    );
+                }
+            );
+
+
+        // ============================================================
+        // TEST CAMERA/MIC
+        // ============================================================
+
+        document
+            .getElementById("mediaBtn")
+            .addEventListener(
+                "click",
+                async () => {
+
+                    try {
+
+                        await getLocalMedia();
+
+                    } catch (error) {
+
+                        setStatus(
+                            "❌ " +
+                            error.message
+                        );
+                    }
+                }
+            );
+
+
+        // ============================================================
+        // CALL
+        // ============================================================
+
+        document
+            .getElementById("callBtn")
+            .addEventListener(
+                "click",
+                async () => {
+
+                    if (
+                        !socket ||
+                        !socket.connected
+                    ) {
+
+                        alert(
+                            "Connect socket first"
+                        );
+
+                        return;
+                    }
+
+
+                    currentPeer =
+                        targetPhoneInput
+                            .value
+                            .trim();
+
+
+                    if (!currentPeer) {
+
+                        alert(
+                            "Enter other user's phone"
+                        );
+
+                        return;
+                    }
+
+
+                    await getLocalMedia();
+
+
+                    socket.emit(
+                        "callUser",
+                        {
+                            to:
+                                currentPeer,
+
+                            callType:
+                                "VIDEO"
+                        }
+                    );
+
+
+                    setStatus(
+                        "📹 Calling " +
+                        currentPeer
+                    );
+                }
+            );
+
+
+        // ============================================================
+        // ACCEPT
+        // ============================================================
+
+        document
+            .getElementById("acceptBtn")
+            .addEventListener(
+                "click",
+                async () => {
+
+                    if (!currentPeer) {
+
+                        alert(
+                            "No incoming call"
+                        );
+
+                        return;
+                    }
+
+
+                    await getLocalMedia();
+
+
+                    socket.emit(
+                        "acceptCall",
+                        {
+                            to:
+                                currentPeer
+                        }
+                    );
+
+
+                    callAccepted =
+                        true;
+
+
+                    setStatus(
+                        "✅ Accepting call..."
+                    );
+                }
+            );
+
+
+        // ============================================================
+        // REJECT
+        // ============================================================
+
+        document
+            .getElementById("rejectBtn")
+            .addEventListener(
+                "click",
+                () => {
+
+                    if (
+                        socket &&
+                        currentPeer
+                    ) {
+
+                        socket.emit(
+                            "rejectCall",
+                            {
+                                to:
+                                    currentPeer
+                            }
+                        );
+                    }
+
+
+                    cleanup();
+
+
+                    setStatus(
+                        "Call rejected"
+                    );
+                }
+            );
+
+
+        // ============================================================
+        // SCREEN SHARE BUTTONS
+        // ============================================================
+
+        document
+            .getElementById("shareBtn")
+            .addEventListener(
+                "click",
+                startScreenShare
+            );
+
+
+        document
+            .getElementById("stopShareBtn")
+            .addEventListener(
+                "click",
+                stopScreenShare
+            );
+
+
+        // ============================================================
+        // END CALL
+        // ============================================================
+
+        document
+            .getElementById("endBtn")
+            .addEventListener(
+                "click",
+                () => {
+
+                    if (
+                        socket &&
+                        currentPeer
+                    ) {
+
+                        socket.emit(
+                            "endCall",
+                            {
+                                to:
+                                    currentPeer
+                            }
+                        );
+                    }
+
+
+                    cleanup();
+
+
+                    setStatus(
+                        "Call ended"
+                    );
+                }
+            );
+
+
+        // ============================================================
+        // CLEANUP
+        // ============================================================
+
+        async function cleanup() {
+
+            sharingScreen = false;
+
+
+            // ========================================================
+            // STOP SCREEN CAPTURE
+            // ========================================================
+
+            if (screenStream) {
+
+                screenStream
+                    .getTracks()
+                    .forEach((track) => {
+
+                        // Prevent native onended from calling
+                        // stopScreenShare() while cleanup is running.
+                        track.onended = null;
+
+                        track.stop();
+                    });
+
+                screenStream = null;
+            }
+
+
+            // ========================================================
+            // CLEAN WEB AUDIO MIXER
+            // ========================================================
+
+            if (micSourceNode) {
+
+                try {
+                    micSourceNode.disconnect();
+                } catch (_) { }
+
+                micSourceNode = null;
+            }
+
+
+            if (screenAudioSourceNode) {
+
+                try {
+                    screenAudioSourceNode.disconnect();
+                } catch (_) { }
+
+                screenAudioSourceNode = null;
+            }
+
+
+            if (mixedAudioTrack) {
+
+                try {
+                    mixedAudioTrack.stop();
+                } catch (_) { }
+
+                mixedAudioTrack = null;
+            }
+
+
+            mixedAudioDestination = null;
+
+
+            if (audioContext) {
+
+                try {
+
+                    await audioContext.close();
+
+                } catch (_) { }
+
+                audioContext = null;
+            }
+
+
+            // ========================================================
+            // CLOSE WEBRTC
+            // ========================================================
+
+            if (peerConnection) {
+
+                peerConnection.ontrack = null;
+
+                peerConnection.onicecandidate = null;
+
+                peerConnection.onconnectionstatechange = null;
+
+                peerConnection.close();
+
+                peerConnection = null;
+            }
+
+
+            // ========================================================
+            // STOP CAMERA + MICROPHONE
+            // ========================================================
+
+            if (localStream) {
+
+                localStream
+                    .getTracks()
+                    .forEach((track) => {
+
+                        track.stop();
+
+                    });
+
+                localStream = null;
+            }
+
+
+            // ========================================================
+            // CLEAR VIDEO ELEMENTS
+            // ========================================================
+
+            localVideo.srcObject = null;
+
+            remoteVideo.srcObject = null;
+
+
+            // ========================================================
+            // CLEAR UI / STATE
+            // ========================================================
+
+            remoteShareState.textContent = "No";
+
+            pendingIce = [];
+
+            callAccepted = false;
+
+            currentPeer = null;
+
+
+            console.log(
+                "✅ Call resources cleaned"
+            );
+        }
+
+    </script>
+
+</body>
+
+</html>
