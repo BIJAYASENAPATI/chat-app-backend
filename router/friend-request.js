@@ -2,15 +2,13 @@ const express = require("express");
 const router = express.Router();
 const db = require("../db/db");
 
-const { FriendRequest, User, BlockedUser, Sequelize } = db;
+const { FriendRequest, User, BlockedUser, Notification, Sequelize } = db;
 const { Op } = Sequelize;
-const authN = require("../middleware/authN");
-
 const { strictLimiter, } = require("../middleware/rateLimiter");
 
+const authN = require("../middleware/authN");
 const validate = require("../middleware/validate");
 const validators = require("../middleware/validators");
-
 
 router.use(authN);
 
@@ -29,7 +27,6 @@ async function isBlockedBetween(userA, userB) {
   return !!block;
 }
 
-
 // helper: does a pending or accepted relationship already exist between these two, in either direction?
 async function findExistingRelation(userA, userB) {
   return FriendRequest.findOne({
@@ -43,7 +40,6 @@ async function findExistingRelation(userA, userB) {
   });
 }
 
-
 // POST /friend-request → send a request
 router.post("/", strictLimiter,
   [
@@ -53,10 +49,6 @@ router.post("/", strictLimiter,
     try {
       const sender = req.user.phone_number;
       const { receiver } = req.body;
-
-      if (!receiver) {
-        return res.status(400).json({ error: "receiver is required", });
-      }
 
       if (receiver === sender) {
         return res.status(400).json({ error: "You cannot send a friend request to yourself", });
@@ -85,7 +77,25 @@ router.post("/", strictLimiter,
         return res.status(409).json({ error: message, });
       }
 
-      const request = await FriendRequest.create({ sender, receiver, status: "pending", });
+      const request = await FriendRequest.create({
+        sender,
+        receiver,
+        status: "pending",
+      });
+
+      try {
+        const senderUser = await User.findByPk(sender);
+
+        await Notification.create({
+          user_id: receiver,
+          type: "FRIEND_REQUEST",
+          body: `${senderUser?.display_name || sender} sent you a friend request`,
+          is_read: false,
+        });
+
+      } catch (notifyError) {
+        console.error("FRIEND_REQUEST notification error:", notifyError.message);
+      }
 
       res.status(201).json({ message: "Friend request sent", data: request, });
     } catch (error) {
@@ -154,10 +164,23 @@ router.put("/:id/accept", async (req, res) => {
     request.status = "accepted";
     await request.save();
 
+    try {
+      const accepter = await User.findByPk(request.receiver);
+
+      await Notification.create({
+        user_id: request.sender,
+        type: "FRIEND_REQUEST_ACCEPTED",
+        body: `${accepter?.display_name || request.receiver} accepted your friend request`,
+        is_read: false,
+      });
+
+    } catch (notifyError) {
+      console.error("FRIEND_REQUEST_ACCEPTED notification error:", notifyError.message);
+    }
+
     res.status(200).json({ message: "Friend request accepted", data: request, });
   } catch (error) {
     console.error("Accept friend request error:", error);
-
     res.status(500).json({ error: error.message, });
   }
 });
@@ -183,7 +206,6 @@ router.put("/:id/reject", async (req, res) => {
     res.status(500).json({ error: error.message });
   }
 });
-
 
 // DELETE /friend-request/:id
 // - sender can cancel their own pending request

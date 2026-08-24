@@ -3,9 +3,9 @@ const router = express.Router();
 const { Op } = require("sequelize");
 
 const { Chat, ChatParticipant, User, Message } = require("../db/db");
-const authN = require("../middleware/authN");
+const { body, param } = require("express-validator");
 
-const { body, param, query, } = require("express-validator");
+const authN = require("../middleware/authN");
 const validate = require("../middleware/validate");
 const validators = require("../middleware/validators");
 
@@ -28,9 +28,7 @@ async function getMembership(chatId, userId) {
 
 // Helper: transfer SUPER_ADMIN before current admin leaves
 //
-// Priority:
-// 1. Existing ADMIN
-// 2. Earliest joined MEMBER
+// Priority: 1. Existing ADMIN, 2. Earliest joined MEMBER
 async function transferSuperAdmin(chatId, leavingUserId) {
   // 1. Prefer an existing ADMIN
   let newSuperAdmin = await ChatParticipant.findOne({
@@ -122,21 +120,6 @@ router.post("/",
       const { chat_type, group_name, group_icon, participant_ids, } = req.body;
       const creator = req.user.phone_number;
 
-      // if (!chat_type || !["DIRECT", "GROUP"].includes(chat_type)) {
-      //   return res.status(400).json({ error: "chat_type must be DIRECT or GROUP", });
-      // }
-
-      // if (
-      //   !Array.isArray(participant_ids) ||
-      //   participant_ids.length === 0
-      // ) {
-      //   return res.status(400).json({ error: "participant_ids (array of phone_numbers) is required", });
-      // }
-
-      // if (chat_type === "GROUP" && !group_name) {
-      //   return res.status(400).json({ error: "group_name is required for GROUP chats", });
-      // }
-
       const chat = await Chat.create({
         chat_type,
         group_name: chat_type === "GROUP" ? group_name : null,
@@ -177,7 +160,6 @@ router.post("/",
     }
   });
 
-
 async function expireStaleFlags(userId) {
   const now = new Date();
 
@@ -204,15 +186,18 @@ async function expireStaleFlags(userId) {
   );
 }
 
-
 // Default:  GET /api/chats    → shows non-archived chats
-
 // Archived:  GET /api/chats?archived=true  → shows only archived chats
 router.get("/", async (req, res) => {
   try {
+    const userId = req.user.phone_number;
+
+    // Automatically clear expired pin/mute settings
+    await expireStaleFlags(userId);
+
     const showArchived = req.query.archived === "true";
 
-    const user = await User.findByPk(req.user.phone_number, {
+    const user = await User.findByPk(userId, {
       include: [
         {
           model: Chat,
@@ -250,14 +235,7 @@ router.get("/", async (req, res) => {
 });
 
 // PIN CHAT
-// PATCH /api/chats/:id/pin
-// Body:
-// { "duration": "24h" }
-// Allowed:
-// 24h
-// 7d
-// 30d
-
+// Allowed: 24h 7d 30d
 router.patch("/:id/pin",
   [
     validators.idParam("id"),
@@ -308,7 +286,6 @@ router.patch("/:id/pin",
   });
 
 // UNPIN CHAT
-// PATCH /api/chats/:id/unpin
 router.patch("/:id/unpin",
   [
     validators.idParam("id"),
@@ -343,7 +320,6 @@ router.patch("/:id/unpin",
   });
 
 // MUTE CHAT
-// PATCH /api/chats/:id/mute
 router.patch("/:id/mute",
   [
     validators.idParam("id"),
@@ -391,13 +367,11 @@ router.patch("/:id/mute",
       });
     } catch (error) {
       console.error("Mute chat error:", error);
-
       return res.status(500).json({ error: error.message, });
     }
   });
 
 // UNMUTE CHAT
-// PATCH /api/chats/:id/unmute
 router.patch("/:id/unmute",
   [
     validators.idParam("id"),
@@ -471,8 +445,8 @@ router.patch("/:id/archive",
     try {
       const chatId = req.params.id;
       const userId = req.user.phone_number;
-
       const archived = req.body.archived === undefined ? true : req.body.archived;
+
       const membership = await ChatParticipant.findOne({
         where: { chat_id: chatId, user_id: userId, },
       });
@@ -500,7 +474,6 @@ router.patch("/:id/archive",
     }
   });
 
-// GET /api/chats/:id
 // Get single chat
 router.get("/:id",
   [
@@ -539,7 +512,6 @@ router.get("/:id",
     }
   });
 
-// POST /api/chats/:id/participants
 // Add member
 router.post("/:id/participants",
   [
@@ -550,10 +522,6 @@ router.post("/:id/participants",
     try {
       const chatId = req.params.id;
       const { user_id } = req.body;
-
-      // if (!user_id) {
-      //   return res.status(400).json({ error: "user_id is required", });
-      // }
 
       const chat = await Chat.findByPk(chatId);
 
@@ -600,7 +568,6 @@ router.post("/:id/participants",
   });
 
 // Remove another member OR leave using this endpoint.
-//
 // IMPORTANT: If SUPER_ADMIN removes/leaves, transfer SUPER_ADMIN first.
 router.delete("/:id/participants/:userId",
   [
@@ -756,8 +723,6 @@ router.post("/:id/leave",
     }
   });
 
-// PATCH /api/chats/:id/participants/:userId/role
-//
 // Change MEMBER / ADMIN / SUPER_ADMIN
 // Only SUPER_ADMIN can change roles.
 router.patch("/:id/participants/:userId/role",
@@ -787,12 +752,6 @@ router.patch("/:id/participants/:userId/role",
       const chatId = req.params.id;
       const targetUser = req.params.userId;
       const { role } = req.body;
-
-      // if (
-      //   !["MEMBER", "ADMIN", "SUPER_ADMIN"].includes(role)
-      // ) {
-      //   return res.status(400).json({ error: "Invalid role", });
-      // }
 
       const requesterMembership = await ChatParticipant.findOne({
         where: {
@@ -830,7 +789,6 @@ router.patch("/:id/participants/:userId/role",
       return res.status(200).json({ message: "Role updated", participant: targetMembership, });
     } catch (error) {
       console.error(error);
-
       return res.status(500).json({ error: error.message, });
     }
   });
@@ -856,7 +814,6 @@ async function expireStaleMessagePins(chatId) {
   );
 }
 
-// POST /api/chats/:chatId/messages/:messageId/pin
 // Body: { "duration": "24h" | "7d" | "30d" } — required, no permanent pin option
 // GROUP → admins only. DIRECT/self-chat → any participant.
 router.post("/:chatId/messages/:messageId/pin",
@@ -917,7 +874,6 @@ router.post("/:chatId/messages/:messageId/pin",
     }
   });
 
-// GET /api/chats/:chatId/pinned-messages
 // Any participant can view what's pinned.
 router.get("/:chatId/pinned-messages", [
   param("chatId")

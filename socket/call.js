@@ -1,7 +1,6 @@
 const crypto = require("crypto");
 
 const { relayToUser, markBusy, clearBusy, isBusy } = require("../utils/call-helper");
-
 const { User, Chat, Call, Notification, } = require("../db/db");
 
 
@@ -18,7 +17,6 @@ const RING_TIMEOUT_MS = 45 * 1000;
 
 // ============================================================
 // HELPERS
-
 function getCallFor(userId) {
     const callId = userActiveCall.get(userId);
 
@@ -28,7 +26,6 @@ function getCallFor(userId) {
 
     return activeCalls.get(callId) || null;
 }
-
 
 function otherPartyOf(call, userId) {
     return call.caller === userId ? call.callee : call.caller;
@@ -55,7 +52,6 @@ function cleanupCall(callId) {
 
 // ============================================================
 // FIND DIRECT CHAT BETWEEN TWO USERS
-
 async function findDirectChatId(userA, userB) {
     try {
         const chats = await Chat.findAll({
@@ -87,8 +83,32 @@ async function findDirectChatId(userA, userB) {
 }
 
 // ============================================================
-// FINALIZE CALL DATABASE ROW
+// MISSED CALL NOTIFICATION
+async function createMissedCallNotification({
+    calleeId,
+    callerId,
+    chatId,
+    callDbId,
+}) {
+    try {
+        const caller = await User.findByPk(callerId);
 
+        await Notification.create({
+            user_id: calleeId,
+            type: "MISSED_CALL",
+            chat_id: chatId || null,
+            call_id: callDbId || null,
+            body: `Missed call from ${caller?.display_name || callerId}`,
+            is_read: false,
+        });
+
+    } catch (error) {
+        console.error("createMissedCallNotification error:", error.message);
+    }
+}
+
+// ============================================================
+// FINALIZE CALL DATABASE ROW
 async function finalizeCallRow(call, status) {
     if (!call.dbId) {
         return;
@@ -115,7 +135,6 @@ async function finalizeCallRow(call, status) {
         );
 
         if (status === "MISSED") {
-
             await createMissedCallNotification({
                 calleeId: call.callee,
                 callerId: call.caller,
@@ -123,7 +142,6 @@ async function finalizeCallRow(call, status) {
                 callDbId: call.dbId,
             });
         }
-
     } catch (err) {
         console.error("finalizeCallRow error:", err.message);
     }
@@ -131,13 +149,11 @@ async function finalizeCallRow(call, status) {
 
 // ============================================================
 // REGISTER CALL HANDLERS
-
 function registerCallHandlers(io, socket) {
     const me = socket.user.phone_number;
 
     // ========================================================
     // CALL USER
-
     socket.on("callUser", async ({ to, callType }) => {
         try {
 
@@ -152,7 +168,6 @@ function registerCallHandlers(io, socket) {
             if (!["AUDIO", "VIDEO"].includes(finalCallType)) {
                 return socket.emit("errorEvent", { error: 'callType must be "AUDIO" or "VIDEO"', });
             }
-
 
             // Caller already busy
             if (getCallFor(me) || isBusy(me)) {
@@ -175,12 +190,43 @@ function registerCallHandlers(io, socket) {
             const calleeOnline = calleeRoom && calleeRoom.size > 0;
 
             if (!calleeOnline) {
-                return socket.emit("errorEvent", { error: "User is offline", });
-            }
+                const chat_id = await findDirectChatId(
+                    me,
+                    to
+                );
 
+                try {
+                    const dbCall = await Call.create({
+                        caller_id: me,
+                        receiver_id: to,
+                        chat_id,
+                        type: finalCallType,
+                        status: "MISSED",
+                        started_at: new Date(),
+                        ended_at: new Date(),
+                        duration: null,
+                    });
+
+                    await createMissedCallNotification({
+                        calleeId: to,
+                        callerId: me,
+                        chatId: chat_id,
+                        callDbId: dbCall.id,
+                    });
+
+                } catch (error) {
+                    console.error("Offline-call logging error:", error.message);
+                }
+
+                return socket.emit("errorEvent", { error: "User is offline. They'll see a missed call notification.", });
+            }
 
             // =================================================
             // CREATE IN-MEMORY CALL
+            const chat_id = await findDirectChatId(
+                me,
+                to
+            );
 
             const callId = crypto.randomUUID();
 
@@ -194,6 +240,7 @@ function registerCallHandlers(io, socket) {
                 acceptedAt: null,
                 timeout: null,
                 dbId: null,
+                chatId: chat_id,
             };
 
             // Store immediately
@@ -205,15 +252,7 @@ function registerCallHandlers(io, socket) {
 
             // =================================================
             // CREATE CALL DATABASE ROW
-
             try {
-                const chat_id = await findDirectChatId(
-                    me,
-                    to
-                );
-
-                const callId = crypto.randomUUID();
-
                 const dbCall = await Call.create({
                     caller_id: me,
                     receiver_id: to,
@@ -227,13 +266,11 @@ function registerCallHandlers(io, socket) {
                 call.dbId = dbCall.id;
             } catch (dbError) {
                 console.error("Call.create error:", dbError.message);
-                // Do not kill live call if
-                // history persistence fails.
+                // Do not kill live call if history persistence fails.
             }
 
             // =================================================
             // 45 SECOND MISSED-CALL TIMEOUT
-
             call.timeout = setTimeout(async () => {
                 const currentCall = activeCalls.get(
                     callId
@@ -260,10 +297,8 @@ function registerCallHandlers(io, socket) {
                 RING_TIMEOUT_MS
             );
 
-
             // =================================================
             // SEND INCOMING CALL
-
             relayToUser(
                 io,
                 me,
@@ -275,7 +310,6 @@ function registerCallHandlers(io, socket) {
                 }
             );
 
-
         } catch (err) {
             console.error("callUser error:", err);
             socket.emit("errorEvent", { error: err.message, });
@@ -284,7 +318,6 @@ function registerCallHandlers(io, socket) {
 
     // ========================================================
     // ACCEPT CALL
-
     socket.on("acceptCall", async ({ to }) => {
         try {
             if (!to) {
@@ -309,7 +342,6 @@ function registerCallHandlers(io, socket) {
             call.acceptedAt = new Date();
 
             // Update database
-
             if (call.dbId) {
                 await Call.update(
                     { status: "ACCEPTED", },
@@ -334,7 +366,6 @@ function registerCallHandlers(io, socket) {
 
     // ========================================================
     // REJECT CALL
-
     socket.on("rejectCall", async ({ to }) => {
         try {
             if (!to) {
@@ -375,7 +406,6 @@ function registerCallHandlers(io, socket) {
 
     // ========================================================
     // WEBRTC OFFER
-
     socket.on("webrtcOffer", ({ to, offer }) => {
         if (!to || !offer) {
             return socket.emit("errorEvent", { error: "to and offer are required", });
@@ -407,7 +437,6 @@ function registerCallHandlers(io, socket) {
 
     // ========================================================
     // WEBRTC ANSWER
-
     socket.on("webrtcAnswer", ({ to, answer }) => {
         if (!to || !answer) {
             return socket.emit("errorEvent", { error: "to and answer are required", });
@@ -439,7 +468,6 @@ function registerCallHandlers(io, socket) {
 
     // ========================================================
     // ICE CANDIDATE
-
     socket.on("iceCandidate", ({ to, candidate }) => {
         if (!to || !candidate) {
             return socket.emit("errorEvent", { error: "to and candidate are required", });
@@ -533,38 +561,11 @@ function registerCallHandlers(io, socket) {
     }
     );
 
-    // ============================================================
-    // MISSED CALL NOTIFICATION
-
-    async function createMissedCallNotification({
-        calleeId,
-        callerId,
-        chatId,
-        callDbId,
-    }) {
-        try {
-            const caller = await User.findByPk(callerId);
-
-            await Notification.create({
-                user_id: calleeId,
-                type: "MISSED_CALL",
-                chat_id: chatId || null,
-                call_id: callDbId || null,
-                body: `Missed call from ${caller?.display_name || callerId}`,
-                is_read: false,
-            });
-
-        } catch (error) {
-            console.error("createMissedCallNotification error:", error.message);
-        }
-    }
-
     // ========================================================
     // END CALL
 
     socket.on("endCall", async ({ to }) => {
         try {
-
             if (!to) {
 
                 return socket.emit("errorEvent", { error: "to is required", });
@@ -580,7 +581,6 @@ function registerCallHandlers(io, socket) {
             ) {
                 return socket.emit("errorEvent", { error: "No call with this user", });
             }
-
 
             relayToUser(
                 io,
