@@ -3,19 +3,17 @@ const { body, param, query, } = require("express-validator");
 
 // ============================================================
 // PHONE NUMBER
-
-const phoneNumber = ( field = "phone_number" ) =>
+const phoneNumber = (field = "phone_number") =>
     body(field)
         .trim()
-        .matches(/^\+?[1-9]\d{7,14}$/)
+        .matches(/^\+91[6-9]\d{9}$/)
         .withMessage(
-            `${field} must be a valid phone number`
+            `${field} must be a valid Indian mobile number with +91 country code`
         );
 
 
 // ============================================================
 // EMAIL
-
 const email = ( field = "email" ) =>
     body(field)
         .optional({
@@ -30,9 +28,26 @@ const email = ( field = "email" ) =>
         .normalizeEmail();
 
 
+
+// ============================================================
+// REQUIRED EMAIL
+const requiredEmail = (field = "email") =>
+    body(field)
+        .trim()
+        .notEmpty()
+        .withMessage(
+            `${field} is required`
+        )
+        .bail()
+        .isEmail()
+        .withMessage(
+            `${field} must be a valid email`
+        )
+        .normalizeEmail();
+
+
 // ============================================================
 // DISPLAY NAME
-
 const displayName = ( field = "display_name" ) =>
     body(field)
         .trim()
@@ -47,7 +62,6 @@ const displayName = ( field = "display_name" ) =>
 
 // ============================================================
 // PASSWORD
-
 const password = ( field = "password" ) =>
     body(field)
         .isLength({
@@ -61,7 +75,6 @@ const password = ( field = "password" ) =>
 
 // ============================================================
 // MESSAGE CONTENT
-
 const messageContent = ( field = "content" ) =>
     body(field)
         .trim()
@@ -76,7 +89,6 @@ const messageContent = ( field = "content" ) =>
 
 // ============================================================
 // CHAT ID IN BODY
-
 const chatIdBody = ( field = "chat_id" ) =>
     body(field)
         .isInt({
@@ -89,7 +101,6 @@ const chatIdBody = ( field = "chat_id" ) =>
 
 // ============================================================
 // NUMERIC ID IN PARAMS
-
 const idParam = ( field = "id" ) =>
     param(field)
         .isInt({
@@ -102,19 +113,17 @@ const idParam = ( field = "id" ) =>
 
 // ============================================================
 // USER ID / PHONE IN BODY
-
-const userIdBody = ( field = "user_id" ) =>
+const userIdBody = (field = "user_id") =>
     body(field)
         .trim()
-        .matches(/^\+?[1-9]\d{7,14}$/)
+        .matches(/^\+91[6-9]\d{9}$/)
         .withMessage(
-            `${field} must be a valid phone number`
+            `${field} must be a valid Indian mobile number with +91 country code`
         );
 
 
 // ============================================================
 // PAGINATION QUERY
-
 const paginationQuery = () => [
 
     query("limit")
@@ -141,6 +150,7 @@ const paginationQuery = () => [
 module.exports = {
     phoneNumber,
     email,
+    requiredEmail,
     displayName,
     password,
     messageContent,

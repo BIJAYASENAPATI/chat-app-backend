@@ -5,6 +5,9 @@ module.exports = (sequelize, DataTypes) => {
       phone_number: { type: DataTypes.STRING, primaryKey: true, allowNull: false, unique: true, },
       display_name: { type: DataTypes.STRING, allowNull: false, },
       email: { type: DataTypes.STRING, allowNull: true, unique: true, validate: { isEmail: true }, },
+      email_verified: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, },
+      verification_token: { type: DataTypes.STRING, allowNull: true, },
+      verification_expires: { type: DataTypes.DATE, allowNull: true, },
       password: { type: DataTypes.STRING, allowNull: false, },
       avatar_url: { type: DataTypes.STRING, allowNull: true, },
       status_bio: { type: DataTypes.STRING, allowNull: false, defaultValue: "Hey there! I am using Chat", },
@@ -29,20 +32,27 @@ module.exports = (sequelize, DataTypes) => {
       },
       system_role: { type: DataTypes.ENUM("USER", "SYSTEM_ADMIN"), defaultValue: "USER", },
       is_active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true, },
-      
+
     },
     {
       tableName: "users",
       timestamps: true,
       // Never send the password hash back in API responses
       defaultScope: {
-        attributes: { exclude: ["password"] },
+        attributes: {
+          exclude: ["password", "verification_token",],
+        },
       },
       scopes: {
         withPassword: {
           attributes: { include: ["password"] },
         },
       },
+      indexes: [
+        {
+          fields: ["verification_token"],
+        },
+      ],
     }
   );
 
