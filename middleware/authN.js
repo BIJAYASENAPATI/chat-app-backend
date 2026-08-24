@@ -30,22 +30,20 @@ const authN = async (req, res, next) => {
 
     } catch (error) {
       if (error.name === "TokenExpiredError") {
-        return res.status(401).json({ message: "Token expired", });
+        return res.status(401).json({ message: "Access token expired", });
       }
 
-      return res.status(401).json({ message: "Invalid token", });
+      return res.status(401).json({ message: "Invalid access token", });
     }
 
     // ====================================================
     // CHECK TOKEN PAYLOAD
-
     if (!decoded.phone_number) {
       return res.status(401).json({ message: "Invalid token payload", });
     }
 
     // ====================================================
     // CHECK USER STILL EXISTS
-
     const user = await User.findByPk(decoded.phone_number);
 
     if (!user) {
@@ -63,7 +61,6 @@ const authN = async (req, res, next) => {
 
     // ====================================================
     // USE CURRENT DATABASE VALUES
-
     req.user = {
       phone_number: user.phone_number,
       display_name: user.display_name,

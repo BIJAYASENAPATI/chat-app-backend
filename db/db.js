@@ -54,7 +54,7 @@ sequelize
   .authenticate()
   .then(() => {
     console.log("✅ Database connected");
-    // return sequelize.sync({ alter: true }); // ⚠️ revert to { alter: true } after one run
+    // return sequelize.sync({ alter: true }); // ⚠️ revert to { alter: true } after one run  
   })
   .then(() => {
     console.log("✅ Models synchronized with DB (tables recreated)");

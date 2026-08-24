@@ -103,19 +103,56 @@ function initSocket(httpServer) {
     // is_online false once ALL of a user's tabs/devices have disconnected.
     const onlineUsers = new Map(); // phone_number -> Set<socket.id>
 
-    // --- Auth: every connecting socket must present the same JWT from /auth/login ---
-    io.use((socket, next) => {
+    // ============================================================
+    // SOCKET AUTHENTICATION
+    // Only ACCESS TOKEN is accepted here, Refresh tokens are used only by POST /auth/refresh.
+
+    io.use(async (socket, next) => {
         try {
-            const token = socket.handshake.auth?.token ||
-                socket.handshake.headers?.authorization?.split(" ")[1];
+            const token =
+                socket.handshake.auth?.token || socket.handshake.headers?.authorization?.split(" ")[1];
 
-            if (!token) return next(new Error("No token provided"));
+            if (!token) {
+                return next(new Error("No access token provided"));
+            }
 
-            const decoded = jwt.verify(token, process.env.JWT_SECRET);
-            socket.user = decoded; // { phone_number, display_name, system_role }
-            next();
-        } catch (err) {
-            next(new Error("Invalid or expired token"));
+            // Verify JWT signature + expiration
+            const decoded = jwt.verify(
+                token,
+                process.env.JWT_SECRET
+            );
+
+            if (!decoded.phone_number) {
+                return next(new Error("Invalid access token payload"));
+            }
+
+            // Make sure user still exists
+            const user = await User.findByPk(decoded.phone_number);
+
+            if (!user) {
+                return next(new Error("User no longer exists"));
+            }
+
+            // Prevent disabled accounts from connecting
+            if (user.is_active === false) {
+                return next(new Error("This account has been disabled"));
+            }
+
+            // Use current database values instead of stale JWT values
+            socket.user = {
+                phone_number: user.phone_number,
+                display_name: user.display_name,
+                system_role: user.system_role,
+            };
+
+            return next();
+
+        } catch (error) {
+            if (error.name === "TokenExpiredError") {
+                return next(new Error("Access token expired"));
+            }
+
+            return next(new Error("Invalid access token"));
         }
     });
 
@@ -653,7 +690,7 @@ function initSocket(httpServer) {
 
                 // ====================================================
                 // WHITEBOARD CLEANUP
-                handleWhiteboardDisconnect( me );
+                handleWhiteboardDisconnect(me);
 
                 // ====================================================
                 // PRESENCE
