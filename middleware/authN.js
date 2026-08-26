@@ -17,8 +17,10 @@ const authN = async (req, res, next) => {
       return res.status(401).json({ message: "No token provided", });
     }
 
+
     // ====================================================
-    // VERIFY JWT -  Checks signature + expiration
+    // 1. VERIFY JWT
+    // Checks signature + expiration
 
     let decoded;
 
@@ -29,6 +31,7 @@ const authN = async (req, res, next) => {
       );
 
     } catch (error) {
+
       if (error.name === "TokenExpiredError") {
         return res.status(401).json({ message: "Access token expired", });
       }
@@ -36,39 +39,104 @@ const authN = async (req, res, next) => {
       return res.status(401).json({ message: "Invalid access token", });
     }
 
+
     // ====================================================
-    // CHECK TOKEN PAYLOAD
+    // 2. CHECK TOKEN PAYLOAD
     if (!decoded.phone_number) {
       return res.status(401).json({ message: "Invalid token payload", });
     }
 
+
     // ====================================================
-    // CHECK USER STILL EXISTS
-    const user = await User.findByPk(decoded.phone_number);
+    // 3. FETCH CURRENT USER FROM DATABASE
+    const user = await User.findByPk(
+      decoded.phone_number
+    );
 
     if (!user) {
       return res.status(401).json({ message: "User no longer exists", });
     }
 
-    // ====================================================
-    // CHECK ACCOUNT STATUS
-    //
-    // Use this only if User model contains is_active.
 
+    // ====================================================
+    // 4. CHECK LEGACY is_active
+    // Keep this because existing code may depend on it
     if (user.is_active === false) {
       return res.status(403).json({ message: "This account has been disabled", });
     }
 
+
     // ====================================================
-    // USE CURRENT DATABASE VALUES
+    // 5. CHECK PERMANENT BAN
+    if (user.account_status === "BANNED") {
+      return res.status(403).json({ error: "Your account has been banned", });
+    }
+
+
+    // ====================================================
+    // 6. CHECK TEMPORARY SUSPENSION
+    if (user.account_status === "SUSPENDED") {
+
+      const now = new Date();
+
+
+      // --------------------------------------------------
+      // Invalid suspension state:
+      // SUSPENDED should always have suspended_until
+
+      if (!user.suspended_until) {
+        return res.status(403).json({
+          error: "Your account is temporarily suspended",
+          suspended_until: null,
+        });
+      }
+
+
+      const suspendedUntil = new Date(user.suspended_until);
+
+      // --------------------------------------------------
+      // Suspension is still active
+
+      if (suspendedUntil > now) {
+        return res.status(403).json({
+          error: "Your account is temporarily suspended",
+          suspended_until: user.suspended_until,
+        });
+      }
+
+
+      // --------------------------------------------------
+      // Suspension has expired
+      // Automatically reactivate account
+      if (suspendedUntil <= now) {
+
+        user.account_status = "ACTIVE";
+        user.suspended_until = null;
+        user.moderation_reason = null;
+        user.moderated_by = null;
+        user.moderated_at = null;
+
+        await user.save();
+      }
+    }
+
+
+    // ====================================================
+    // 6. USE CURRENT DATABASE VALUES
+
     req.user = {
       phone_number: user.phone_number,
       display_name: user.display_name,
       system_role: user.system_role,
     };
+
+
+    // ====================================================
+    // 7. CONTINUE REQUEST
     next();
 
   } catch (error) {
+    console.error("authN middleware error:", error);
     return res.status(500).json({ message: error.message, });
   }
 };

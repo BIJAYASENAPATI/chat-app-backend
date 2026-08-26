@@ -185,6 +185,47 @@ router.post("/login", strictLimiter,
         return res.status(403).json({ error: "Please verify your email before logging in.", });
       }
 
+
+      // ============================================================
+      // CHECK PERMANENT BAN
+      if (user.account_status === "BANNED") {
+        return res.status(403).json({ error: "Your account has been banned", });
+      }
+
+      // ============================================================
+      // CHECK TEMPORARY SUSPENSION
+      if (user.account_status === "SUSPENDED") {
+        const now = new Date();
+
+        if (!user.suspended_until) {
+          return res.status(403).json({
+            error: "Your account is temporarily suspended",
+            suspended_until: null,
+          });
+        }
+
+        const suspendedUntil = new Date(user.suspended_until);
+
+        // Suspension still active
+        if (suspendedUntil > now) {
+          return res.status(403).json({
+            error: "Your account is temporarily suspended",
+            suspended_until: user.suspended_until,
+          });
+        }
+
+        // Suspension expired → reactivate
+        if (suspendedUntil <= now) {
+          user.account_status = "ACTIVE";
+          user.suspended_until = null;
+          user.moderation_reason = null;
+          user.moderated_by = null;
+          user.moderated_at = null;
+
+          await user.save();
+        }
+      }
+
       await user.update({
         is_online: true,
         last_seen: new Date(),
@@ -270,9 +311,7 @@ router.post("/refresh",
   [
     body("refreshToken")
       .notEmpty()
-      .withMessage(
-        "refreshToken is required"
-      ),
+      .withMessage( "refreshToken is required" ),
 
     validate,
   ],
@@ -281,14 +320,10 @@ router.post("/refresh",
     try {
       const { refreshToken, } = req.body;
 
-      const tokenHash = hashToken(
-        refreshToken
-      );
+      const tokenHash = hashToken( refreshToken );
 
       const existing = await RefreshToken.findOne({
-        where: {
-          token_hash: tokenHash,
-        },
+        where: { token_hash: tokenHash, },
       });
 
       if (!existing) {
@@ -296,14 +331,10 @@ router.post("/refresh",
       }
 
       // Token already used/revoked
-      if (
-        existing.revoked_at
-      ) {
+      if ( existing.revoked_at ) {
 
         await RefreshToken.update(
-          {
-            revoked_at: new Date(),
-          },
+          { revoked_at: new Date(), },
           {
             where: {
               user_id: existing.user_id,
@@ -320,9 +351,7 @@ router.post("/refresh",
 
       // Expired refresh token
       if (
-        new Date(
-          existing.expires_at
-        ) <=
+        new Date( existing.expires_at ) <=
         new Date()
       ) {
 
@@ -343,10 +372,54 @@ router.post("/refresh",
       }
 
       // User still active
-      if (
-        user.is_active === false
-      ) {
+      if ( user.is_active === false ) {
         return res.status(403).json({ error: "This account has been disabled", });
+      }
+
+      // ============================================================
+      // CHECK PERMANENT BAN
+      if (user.account_status === "BANNED") {
+
+        await RefreshToken.update(
+          { revoked_at: new Date(), },
+          {
+            where: {
+              user_id: user.phone_number,
+              revoked_at: null,
+            },
+          }
+        );
+
+        return res.status(403).json({ error: "Your account has been banned", });
+      }
+
+
+      // ============================================================
+      // CHECK TEMPORARY SUSPENSION
+      if (user.account_status === "SUSPENDED") {
+        const now = new Date();
+
+        if (!user.suspended_until) {
+          return res.status(403).json({ error: "Your account is temporarily suspended", suspended_until: null, });
+        }
+
+        const suspendedUntil = new Date(user.suspended_until);
+
+        if (suspendedUntil > now) {
+          return res.status(403).json({
+            error: "Your account is temporarily suspended",
+            suspended_until: user.suspended_until,
+          });
+        }
+
+        // Suspension expired → reactivate
+        user.account_status = "ACTIVE";
+        user.suspended_until = null;
+        user.moderation_reason = null;
+        user.moderated_by = null;
+        user.moderated_at = null;
+
+        await user.save();
       }
 
       // Revoke old refresh token
@@ -384,9 +457,7 @@ router.post("/logout",
   [
     body("refreshToken")
       .notEmpty()
-      .withMessage(
-        "refreshToken is required"
-      ),
+      .withMessage( "refreshToken is required" ),
 
     validate,
   ],
@@ -394,14 +465,10 @@ router.post("/logout",
   async (req, res) => {
 
     try {
-      const tokenHash = hashToken(
-        req.body.refreshToken
-      );
+      const tokenHash = hashToken( req.body.refreshToken );
 
       await RefreshToken.update(
-        {
-          revoked_at: new Date(),
-        },
+        { revoked_at: new Date(), },
         {
           where: {
             token_hash: tokenHash,
@@ -442,9 +509,7 @@ router.put("/change-password", authN, strictLimiter,
 
       const user = await User
         .scope("withPassword")
-        .findByPk(
-          req.user.phone_number
-        );
+        .findByPk( req.user.phone_number );
 
       if (!user) {
         return res.status(404).json({ error: "User not found", });
@@ -542,7 +607,6 @@ router.post("/forgot-password", strictLimiter,
       });
 
       const frontendUrl = process.env.FRONTEND_URL || "http://localhost:5173";
-
       const resetLink = `${frontendUrl}/reset-password?token=${rawToken}`;
 
       await sendPasswordResetEmail(
@@ -576,7 +640,6 @@ router.post("/reset-password", strictLimiter,
   async (req, res) => {
     try {
       const { token, newPassword, } = req.body;
-
       const tokenHash = hashToken(token);
 
       const resetToken = await PasswordResetToken.findOne({
@@ -590,10 +653,7 @@ router.post("/reset-password", strictLimiter,
         return res.status(400).json({ error: "Invalid or already used reset token", });
       }
 
-      if (
-        new Date(resetToken.expires_at) <=
-        new Date()
-      ) {
+      if ( new Date(resetToken.expires_at) <= new Date() ) {
         await resetToken.update({
           used_at: new Date(),
         });
@@ -603,9 +663,7 @@ router.post("/reset-password", strictLimiter,
 
       const user = await User
         .scope("withPassword")
-        .findByPk(
-          resetToken.user_id
-        );
+        .findByPk( resetToken.user_id );
 
       if (!user) {
         return res.status(400).json({ error: "Invalid reset token", });
@@ -615,10 +673,7 @@ router.post("/reset-password", strictLimiter,
         return res.status(403).json({ error: "This account has been disabled", });
       }
 
-      user.password = await bcrypt.hash(
-        newPassword,
-        10
-      );
+      user.password = await bcrypt.hash( newPassword, 10 );
 
       await user.save();
 
@@ -646,6 +701,5 @@ router.post("/reset-password", strictLimiter,
     }
   }
 );
-
 
 module.exports = router;

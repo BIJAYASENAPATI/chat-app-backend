@@ -5,9 +5,14 @@ module.exports = (sequelize, DataTypes) => {
       id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true, },
       chat_id: { type: DataTypes.INTEGER, allowNull: false, },
       user_id: { type: DataTypes.STRING, allowNull: false, },
-      role: { type: DataTypes.ENUM("MEMBER", "ADMIN", "SUPER_ADMIN"), allowNull: false, defaultValue: "MEMBER", },
-      joined_at: { type: DataTypes.DATE, allowNull: false, defaultValue: DataTypes.NOW, },
 
+      role: {
+        type: DataTypes.ENUM("GROUP_ADMIN", "GROUP_MEMBER"),
+        allowNull: true,
+        defaultValue: null,
+      },
+
+      joined_at: { type: DataTypes.DATE, allowNull: false, defaultValue: DataTypes.NOW, },
       is_muted: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, },
       is_archived: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, },
       is_pinned: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, },

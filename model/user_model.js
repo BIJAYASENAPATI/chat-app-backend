@@ -33,6 +33,21 @@ module.exports = (sequelize, DataTypes) => {
       system_role: { type: DataTypes.ENUM("USER", "SYSTEM_ADMIN"), defaultValue: "USER", },
       is_active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true, },
 
+      account_status: {
+        type: DataTypes.ENUM(
+          "ACTIVE",
+          "SUSPENDED",
+          "BANNED"
+        ),
+        allowNull: false,
+        defaultValue: "ACTIVE",
+      },
+
+      moderation_reason: { type: DataTypes.TEXT, allowNull: true, },
+      moderated_by: { type: DataTypes.STRING, allowNull: true, },
+      moderated_at: { type: DataTypes.DATE, allowNull: true, },
+      suspended_until: { type: DataTypes.DATE, allowNull: true, },
+
     },
     {
       tableName: "users",
@@ -58,14 +73,11 @@ module.exports = (sequelize, DataTypes) => {
 
   User.associate = (models) => {
     User.hasMany(models.Chat, { foreignKey: "created_by", as: "createdChats", });
-    User.belongsToMany(models.Chat, {
-      through: models.ChatParticipant,
-      foreignKey: "user_id",
-      otherKey: "chat_id",
-      as: "chats",
-    });
+    User.belongsToMany(models.Chat, { through: models.ChatParticipant, foreignKey: "user_id", otherKey: "chat_id", as: "chats", });
     User.hasMany(models.ChatParticipant, { foreignKey: "user_id", onDelete: "CASCADE", });
     User.hasMany(models.Message, { foreignKey: "sender_id", as: "sentMessages", onDelete: "CASCADE", });
+    User.belongsTo(models.User, { foreignKey: "moderated_by", targetKey: "phone_number", as: "moderatedByUser", onDelete: "SET NULL", });
+
   };
 
   return User;

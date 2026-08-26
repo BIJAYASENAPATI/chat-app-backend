@@ -11,6 +11,8 @@ const { registerGroupCallHandlers, handleGroupCallDisconnect } = require("./grou
 const registerScreenShareHandlers = require("./screen-share");
 const { registerWhiteboardHandlers, handleWhiteboardDisconnect, } = require("./whiteboard");
 
+let ioInstance = null;
+
 async function isDirectChatBlocked(chatId, userId) {
     const chat = await Chat.findByPk(chatId, {
         include: [
@@ -99,18 +101,19 @@ function initSocket(httpServer) {
         cors: { origin: "*" }, // tighten this to your frontend's origin in production
     });
 
+    ioInstance = io;
+
     // Tracks which socket ids belong to which user, so we only flip
     // is_online false once ALL of a user's tabs/devices have disconnected.
     const onlineUsers = new Map(); // phone_number -> Set<socket.id>
 
+
     // ============================================================
     // SOCKET AUTHENTICATION
     // Only ACCESS TOKEN is accepted here, Refresh tokens are used only by POST /auth/refresh.
-
     io.use(async (socket, next) => {
         try {
-            const token =
-                socket.handshake.auth?.token || socket.handshake.headers?.authorization?.split(" ")[1];
+            const token = socket.handshake.auth?.token || socket.handshake.headers?.authorization?.split(" ")[1];
 
             if (!token) {
                 return next(new Error("No access token provided"));
@@ -138,6 +141,42 @@ function initSocket(httpServer) {
                 return next(new Error("This account has been disabled"));
             }
 
+            // ============================================================
+            // ACCOUNT MODERATION STATUS
+
+            // Permanent ban
+            if (user.account_status === "BANNED") {
+                return next(new Error("Your account has been banned"));
+            }
+
+
+            // Temporary suspension
+            if (user.account_status === "SUSPENDED") {
+
+                const now = new Date();
+
+                // Invalid suspension state
+                if (!user.suspended_until) {
+                    return next(new Error("Your account is temporarily suspended"));
+                }
+
+                const suspendedUntil = new Date(user.suspended_until);
+
+                // Suspension still active
+                if (suspendedUntil > now) {
+                    return next(new Error("Your account is temporarily suspended"));
+                }
+
+                // Suspension expired -> automatically reactivate
+                user.account_status = "ACTIVE";
+                user.suspended_until = null;
+                user.moderation_reason = null;
+                user.moderated_by = null;
+                user.moderated_at = null;
+
+                await user.save();
+            }
+
             // Use current database values instead of stale JWT values
             socket.user = {
                 phone_number: user.phone_number,
@@ -155,6 +194,7 @@ function initSocket(httpServer) {
             return next(new Error("Invalid access token"));
         }
     });
+
 
     // ============================================================
     // CONNECTION
@@ -224,6 +264,7 @@ function initSocket(httpServer) {
             socket.emit("errorEvent", { error: err.message });
         }
 
+
         // ============================================================
         // join → explicitly join a chat room (e.g. right after creating a new
         // conversation, so you don't have to reconnect to start receiving it)
@@ -238,6 +279,7 @@ function initSocket(httpServer) {
                 socket.emit("errorEvent", { error: err.message });
             }
         });
+
 
         // ============================================================
         // SEND MESSAGE
@@ -261,7 +303,6 @@ function initSocket(httpServer) {
                     // BLOCK CHECK
                     // DIRECT -> blocked users cannot message
                     // GROUP  -> blocking does not affect messaging
-
                     const blocked = await isDirectChatBlocked(chat_id, me);
 
                     if (blocked) {
@@ -270,7 +311,6 @@ function initSocket(httpServer) {
 
                     // ------------------------------------------------
                     // VALIDATE MENTIONS
-
                     let validMentions = [];
 
                     try {
@@ -367,8 +407,7 @@ function initSocket(httpServer) {
                             const isMentioned = validMentions.includes(participant.user_id);
 
                             const isMuted = participant.is_muted === true && (
-                                participant.mute_until === null ||
-                                new Date(participant.mute_until) > now
+                                participant.mute_until === null || new Date(participant.mute_until) > now
                             );
 
                             // Mention always overrides mute
@@ -403,7 +442,6 @@ function initSocket(httpServer) {
                                             : `New message from ${socket.user.display_name || me}`,
 
                                         is_read: false,
-
                                         is_mention: isMentioned,
                                     };
                                 }
@@ -416,6 +454,7 @@ function initSocket(httpServer) {
                 }
             }
         );
+
 
         // typing → notify everyone else in the chat room that you're typing
         socket.on("typing", async ({ chat_id }) => {
@@ -613,10 +652,10 @@ function initSocket(httpServer) {
             }
         });
 
+
         // Remove reaction
         socket.on("removeReaction", async ({ message_id }) => {
             try {
-
                 if (!message_id) {
                     return socket.emit("errorEvent", { error: "message_id is required", });
                 }
@@ -658,11 +697,11 @@ function initSocket(httpServer) {
             }
         });
 
+
         // DISCONNECT → only flip offline once the user's last socket closes
         // ============================================================
         // Only mark offline / clean up calls when the user's LAST
         // active socket disconnects.
-
         socket.on("disconnect", async () => {
             try {
                 const sockets = onlineUsers.get(me);
@@ -720,4 +759,14 @@ function initSocket(httpServer) {
     return io;
 }
 
+function getIO() {
+
+    if (!ioInstance) {
+        throw new Error("Socket.IO has not been initialized");
+    }
+
+    return ioInstance;
+}
+
 module.exports = initSocket;
+module.exports.getIO = getIO;

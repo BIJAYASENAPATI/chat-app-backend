@@ -12,96 +12,78 @@ const validators = require("../middleware/validators");
 
 router.use(authN);
 
-// Helper: check whether user is ADMIN or SUPER_ADMIN
-async function requireAdmin(chatId, userId) {
-  const membership = await ChatParticipant.findOne({
-    where: { chat_id: chatId, user_id: userId, },
-  });
-
-  return (membership && ["ADMIN", "SUPER_ADMIN"].includes(membership.role));
-}
 
 // Helper: get user's membership
 async function getMembership(chatId, userId) {
   return await ChatParticipant.findOne({ where: { chat_id: chatId, user_id: userId, }, });
 }
 
-// Helper: transfer SUPER_ADMIN before current admin leaves
-//
-// Priority: 1. Existing ADMIN, 2. Earliest joined MEMBER
-async function transferSuperAdmin(chatId, leavingUserId) {
-  // 1. Prefer an existing ADMIN
-  let newSuperAdmin = await ChatParticipant.findOne({
+async function isGroupAdminOrSystemAdmin(chatId, user) {
+  if (user.system_role === "SYSTEM_ADMIN") {
+    return true;
+  }
+
+  const membership = await ChatParticipant.findOne({
     where: {
       chat_id: chatId,
-      role: "ADMIN",
-      user_id: { [Op.ne]: leavingUserId, },
+      user_id: user.phone_number,
     },
-    order: [["joined_at", "ASC"]],
   });
 
-  // 2. If no ADMIN exists, select earliest remaining MEMBER
-  if (!newSuperAdmin) {
-    newSuperAdmin = await ChatParticipant.findOne({
-      where: {
-        chat_id: chatId,
-        role: "MEMBER",
-        user_id: { [Op.ne]: leavingUserId, },
-      },
-      order: [["joined_at", "ASC"]],
-    });
-  }
-
-  // 3. Nobody available
-  if (!newSuperAdmin) {
-    return null;
-  }
-
-  // 4. Promote selected user
-  await newSuperAdmin.update({ role: "SUPER_ADMIN", });
-  return newSuperAdmin;
+  return (membership?.role === "GROUP_ADMIN");
 }
 
 // Helper: can this user pin/unpin messages in this chat?
 // GROUP chats → admins only. DIRECT (or self-chat) → any participant.
-async function canManagePins(chatId, userId) {
+async function canManagePins(chatId, user) {
   const chat = await Chat.findByPk(chatId);
-  if (!chat) return { chat: null, allowed: false };
 
-  const membership = await ChatParticipant.findOne({ where: { chat_id: chatId, user_id: userId } });
-  if (!membership) return { chat, allowed: false };
+  if (!chat) {
+    return {
+      chat: null,
+      allowed: false,
+    };
+  }
+
+  if (user.system_role === "SYSTEM_ADMIN") {
+    return { chat, allowed: true, };
+  }
+
+  const membership = await ChatParticipant.findOne({
+    where: {
+      chat_id: chatId,
+      user_id: user.phone_number,
+    },
+  });
+
+  if (!membership) {
+    return { chat, allowed: false, };
+  }
 
   if (chat.chat_type === "GROUP") {
-    return { chat, allowed: ["ADMIN", "SUPER_ADMIN"].includes(membership.role) };
+    return {
+      chat,
+      allowed: membership.role === "GROUP_ADMIN",
+    };
   }
-  return { chat, allowed: true };
+
+  return { chat, allowed: true, };
 }
 
 // Create DIRECT or GROUP chat
 router.post("/",
   [
     body("chat_type")
-      .isIn([
-        "DIRECT",
-        "GROUP",
-      ])
-      .withMessage(
-        "chat_type must be DIRECT or GROUP"
-      ),
+      .equals("GROUP")
+      .withMessage( "This endpoint only creates GROUP chats" ),
 
     body("participant_ids")
       .isArray({ min: 1 })
-      .withMessage(
-        "participant_ids must be a non-empty array"
-      ),
+      .withMessage("participant_ids must be a non-empty array"),
 
     body("participant_ids.*")
-      .matches(
-        /^\+?[1-9]\d{7,14}$/
-      )
-      .withMessage(
-        "Each participant must be a valid phone number"
-      ),
+      .matches(/^\+91[6-9]\d{9}$/)
+      .withMessage("Each participant must be a valid Indian mobile number with +91 country code"),
 
     body("group_name")
       .if(
@@ -137,8 +119,12 @@ router.post("/",
           chat_id: chat.id,
           user_id,
 
-          // Creator becomes SUPER_ADMIN in groups
-          role: user_id === creator && chat_type === "GROUP" ? "SUPER_ADMIN" : "MEMBER",
+          role: chat_type === "GROUP" ? (
+            user_id === creator
+              ? "GROUP_ADMIN"
+              : "GROUP_MEMBER"
+          )
+            : null,
         }))
       );
 
@@ -409,12 +395,18 @@ router.get("/:id/mute",
     validate,
   ], async (req, res) => {
     try {
-      const membership = await ChatParticipant.findOne({
-        where: { chat_id: req.params.id, user_id: req.user.phone_number },
-      });
+      const membership =
+        await ChatParticipant.findOne({
+          where: {
+            chat_id: req.params.id,
+            user_id: req.user.phone_number,
+          },
+        });
 
       if (!membership) {
-        return res.status(403).json({ error: "You are not a participant of this chat" });
+        return res.status(403).json({
+          error: "You are not a participant of this chat",
+        });
       }
 
       return res.status(200).json({
@@ -448,11 +440,14 @@ router.patch("/:id/archive",
       const archived = req.body.archived === undefined ? true : req.body.archived;
 
       const membership = await ChatParticipant.findOne({
-        where: { chat_id: chatId, user_id: userId, },
+        where: {
+          chat_id: chatId,
+          user_id: userId,
+        },
       });
 
       if (!membership) {
-        return res.status(404).json({ error: "You are not a participant of this chat", });
+        return res.status(403).json({ error: "You are not a participant of this chat", });
       }
 
       membership.is_archived = archived;
@@ -512,6 +507,68 @@ router.get("/:id",
     }
   });
 
+
+// ============================================================
+// GROUP PERMISSION:
+// Allow / disallow GROUP_MEMBER to add participants
+router.patch("/:id/permissions/add-participants",
+  [
+    validators.idParam("id"),
+
+    body("enabled")
+      .isBoolean()
+      .withMessage(
+        "enabled must be true or false"
+      ),
+
+    validate,
+  ],
+  async (req, res) => {
+    try {
+      const chatId = req.params.id;
+      const { enabled } = req.body;
+      const chat = await Chat.findByPk(chatId);
+
+      if (!chat) {
+        return res.status(404).json({ error: "Chat not found", });
+      }
+
+      if (chat.chat_type !== "GROUP") {
+        return res.status(400).json({ error: "This permission is only available for GROUP chats", });
+      }
+
+      const allowed = await isGroupAdminOrSystemAdmin(
+        chatId,
+        req.user
+      );
+
+      if (!allowed) {
+        return res.status(403).json({ error: "Only a group admin or system admin can change this permission", });
+      }
+
+      chat.members_can_add_participants = enabled;
+      await chat.save();
+
+      return res.status(200).json({
+        message: enabled
+          ? "Group members can now add participants"
+          : "Group members can no longer add participants",
+
+        data: {
+          chat_id: chat.id,
+          members_can_add_participants:
+            chat.members_can_add_participants,
+        },
+      });
+
+    } catch (error) {
+      console.error(error);
+      return res.status(500).json({ error: error.message, });
+    }
+  }
+);
+
+
 // Add member
 router.post("/:id/participants",
   [
@@ -533,12 +590,20 @@ router.post("/:id/participants",
         return res.status(400).json({ error: "Can only add participants to GROUP chats", });
       }
 
-      const isAdmin = await requireAdmin(
-        chatId, req.user.phone_number
-      );
+      const requesterMembership = await ChatParticipant.findOne({
+        where: {
+          chat_id: chatId,
+          user_id: req.user.phone_number,
+        },
+      });
 
-      if (!isAdmin) {
-        return res.status(403).json({ error: "Only group admins can add members", });
+      const isSystemAdmin = req.user.system_role === "SYSTEM_ADMIN";
+      const isGroupAdmin = requesterMembership?.role === "GROUP_ADMIN";
+      const isGroupMember = requesterMembership?.role === "GROUP_MEMBER";
+      const membersCanAdd = chat.members_can_add_participants === true;
+
+      if (!isSystemAdmin && !isGroupAdmin && !(isGroupMember && membersCanAdd)) {
+        return res.status(403).json({ error: "You do not have permission to add participants", });
       }
 
       // Make sure user exists
@@ -548,14 +613,13 @@ router.post("/:id/participants",
         return res.status(404).json({ error: "User not found", });
       }
 
-      const [participant, created] =
-        await ChatParticipant.findOrCreate({
-          where: {
-            chat_id: chatId,
-            user_id,
-          },
-          defaults: { role: "MEMBER", },
-        });
+      const [participant, created] = await ChatParticipant.findOrCreate({
+        where: {
+          chat_id: chatId,
+          user_id,
+        },
+        defaults: { role: "GROUP_MEMBER", },
+      });
 
       if (!created) {
         return res.status(409).json({ error: "User already in chat", });
@@ -567,17 +631,15 @@ router.post("/:id/participants",
     }
   });
 
-// Remove another member OR leave using this endpoint.
-// IMPORTANT: If SUPER_ADMIN removes/leaves, transfer SUPER_ADMIN first.
 router.delete("/:id/participants/:userId",
   [
     validators.idParam("id"),
 
     param("userId")
       .trim()
-      .matches(/^\+?[1-9]\d{7,14}$/)
+      .matches(/^\+91[6-9]\d{9}$/)
       .withMessage(
-        "userId must be a valid phone number"
+        "userId must be a valid Indian mobile number with +91 country code"
       ),
 
     validate,
@@ -602,35 +664,35 @@ router.delete("/:id/participants/:userId",
         return res.status(404).json({ error: "Participant not found", });
       }
 
-      const requesterMembership = await getMembership(chatId, requester);
+      const requesterMembership = await getMembership(
+        chatId,
+        requester
+      );
+
       const isSelf = targetUser === requester;
-      const isAdmin = requesterMembership && ["ADMIN", "SUPER_ADMIN"].includes(requesterMembership.role);
+      const isSystemAdmin = req.user.system_role === "SYSTEM_ADMIN";
+      const isGroupAdmin = requesterMembership?.role === "GROUP_ADMIN";
 
-      // User can remove themselves.
-      // Removing another user requires ADMIN/SUPER_ADMIN.
-      if (!isSelf && !isAdmin) {
-        return res.status(403).json({ error: "Only group admins can remove other members", });
+      if (!isSelf && !isSystemAdmin && !isGroupAdmin) {
+        return res.status(403).json({ error: "Only a group admin or system admin can remove members", });
       }
 
-      // ADMIN cannot remove SUPER_ADMIN
-      if (
-        !isSelf && targetMembership.role === "SUPER_ADMIN" && requesterMembership?.role !== "SUPER_ADMIN"
-      ) {
-        return res.status(403).json({ error: "Only the super admin can remove the super admin", });
-      }
-
-      // If SUPER_ADMIN is leaving/removing themselves,
-      // transfer ownership first.
-      if (
-        isSelf && targetMembership.role === "SUPER_ADMIN"
-      ) {
-        const remainingCount = await ChatParticipant.count({
-          where: { chat_id: chatId, },
+      if (targetMembership.role === "GROUP_ADMIN" && !isSystemAdmin) {
+        const adminCount = await ChatParticipant.count({
+          where: {
+            chat_id: chatId,
+            role: "GROUP_ADMIN",
+          },
         });
 
-        // If other members exist, promote another user.
-        if (remainingCount > 1) {
-          await transferSuperAdmin(chatId, targetUser);
+        const participantCount = await ChatParticipant.count({
+          where: {
+            chat_id: chatId,
+          },
+        });
+
+        if (adminCount === 1 && participantCount > 1) {
+          return res.status(400).json({ error: "Cannot remove the last group admin while other members remain", });
         }
       }
 
@@ -654,7 +716,6 @@ router.delete("/:id/participants/:userId",
       return res.status(200).json({ message: isSelf ? "Left group" : "Participant removed", });
     } catch (error) {
       console.error(error);
-
       return res.status(500).json({ error: error.message, });
     }
   });
@@ -684,16 +745,22 @@ router.post("/:id/leave",
         return res.status(404).json({ error: "You are not a participant of this group", });
       }
 
-      // Count current members
-      const memberCount = await ChatParticipant.count({
-        where: { chat_id: chatId, },
-      });
+      if (membership.role === "GROUP_ADMIN") {
+        const adminCount = await ChatParticipant.count({
+          where: {
+            chat_id: chatId,
+            role: "GROUP_ADMIN",
+          },
+        });
 
-      // If SUPER_ADMIN is leaving
-      if (membership.role === "SUPER_ADMIN") {
-        // Other members exist → transfer SUPER_ADMIN
-        if (memberCount > 1) {
-          await transferSuperAdmin(chatId, userId);
+        const memberCount = await ChatParticipant.count({
+          where: {
+            chat_id: chatId,
+          },
+        });
+
+        if (adminCount === 1 && memberCount > 1) {
+          return res.status(400).json({ error: "Promote another member to group admin before leaving", });
         }
       }
 
@@ -723,31 +790,30 @@ router.post("/:id/leave",
     }
   });
 
-// Change MEMBER / ADMIN / SUPER_ADMIN
-// Only SUPER_ADMIN can change roles.
+// Change MEMBER / ADMIN 
 router.patch("/:id/participants/:userId/role",
   [
     validators.idParam("id"),
 
     param("userId")
       .trim()
-      .matches(/^\+?[1-9]\d{7,14}$/)
+      .matches(/^\+91[6-9]\d{9}$/)
       .withMessage(
-        "userId must be a valid phone number"
+        "userId must be a valid Indian mobile number with +91 country code"
       ),
 
     body("role")
       .isIn([
-        "MEMBER",
-        "ADMIN",
-        "SUPER_ADMIN",
+        "GROUP_MEMBER",
+        "GROUP_ADMIN",
       ])
       .withMessage(
-        "role must be MEMBER, ADMIN, or SUPER_ADMIN"
+        "role must be GROUP_MEMBER or GROUP_ADMIN"
       ),
 
     validate,
-  ], async (req, res) => {
+  ],
+  async (req, res) => {
     try {
       const chatId = req.params.id;
       const targetUser = req.params.userId;
@@ -760,8 +826,15 @@ router.patch("/:id/participants/:userId/role",
         },
       });
 
-      if (!requesterMembership || requesterMembership.role !== "SUPER_ADMIN") {
-        return res.status(403).json({ error: "Only the super admin can change roles", });
+      const isSystemAdmin = req.user.system_role === "SYSTEM_ADMIN";
+      const isGroupAdmin = requesterMembership?.role === "GROUP_ADMIN";
+
+      if (!isSystemAdmin && !isGroupAdmin) {
+        return res.status(403).json({ error: "Only a group admin or system admin can change roles", });
+      }
+
+      if (!isSystemAdmin && targetUser === req.user.phone_number) {
+        return res.status(400).json({ error: "A group admin cannot change their own role", });
       }
 
       const targetMembership = await ChatParticipant.findOne({
@@ -772,15 +845,19 @@ router.patch("/:id/participants/:userId/role",
         return res.status(404).json({ error: "Participant not found", });
       }
 
-      // If assigning SUPER_ADMIN to another user,
-      // demote current SUPER_ADMIN to ADMIN first.
-      if (role === "SUPER_ADMIN") {
-        await ChatParticipant.update(
-          { role: "ADMIN", },
-          {
-            where: { chat_id: chatId, role: "SUPER_ADMIN", },
-          }
-        );
+      if (
+        targetMembership.role === "GROUP_ADMIN" && role === "GROUP_MEMBER" && !isSystemAdmin
+      ) {
+        const adminCount = await ChatParticipant.count({
+          where: {
+            chat_id: chatId,
+            role: "GROUP_ADMIN",
+          },
+        });
+
+        if (adminCount === 1) {
+          return res.status(400).json({ error: "Cannot demote the last group admin", });
+        }
       }
 
       targetMembership.role = role;
@@ -788,15 +865,14 @@ router.patch("/:id/participants/:userId/role",
 
       return res.status(200).json({ message: "Role updated", participant: targetMembership, });
     } catch (error) {
-      console.error(error);
       return res.status(500).json({ error: error.message, });
     }
   });
 
+
 // ============================================================
 // MESSAGE PIN (chat-wide, not per-user — different feature from
 // PATCH /:id/pin above, which pins the whole chat in your own list)
-
 const MESSAGE_PIN_DURATIONS = {
   "24h": 24 * 60 * 60 * 1000,
   "7d": 7 * 24 * 60 * 60 * 1000,
@@ -837,7 +913,7 @@ router.post("/:chatId/messages/:messageId/pin",
         return res.status(400).json({ error: 'duration must be "24h", "7d", or "30d"' });
       }
 
-      const { chat, allowed } = await canManagePins(chatId, userId);
+      const { chat, allowed } = await canManagePins(chatId, req.user);
       if (!chat) return res.status(404).json({ error: "Chat not found" });
       if (!allowed) {
         return res.status(403).json({
@@ -869,7 +945,6 @@ router.post("/:chatId/messages/:messageId/pin",
 
       return res.status(200).json({ message: `Message pinned for ${duration}`, data: message });
     } catch (error) {
-      console.error("Pin message error:", error);
       return res.status(500).json({ error: error.message });
     }
   });
@@ -887,8 +962,10 @@ router.get("/:chatId/pinned-messages", [
     const userId = req.user.phone_number;
 
     const membership = await ChatParticipant.findOne({ where: { chat_id: chatId, user_id: userId } });
-    if (!membership) {
-      return res.status(403).json({ error: "You are not a participant of this chat" });
+    const isSystemAdmin = req.user.system_role === "SYSTEM_ADMIN";
+
+    if (!membership && !isSystemAdmin) {
+      return res.status(403).json({ error: "You are not a participant of this chat", });
     }
 
     await expireStaleMessagePins(chatId);
@@ -901,12 +978,11 @@ router.get("/:chatId/pinned-messages", [
 
     return res.status(200).json(pinned);
   } catch (error) {
-    console.error("Get pinned messages error:", error);
     return res.status(500).json({ error: error.message });
   }
 });
 
-// DELETE /api/chats/:chatId/messages/:messageId/pin
+// DELETE  messages/:messageId/pin
 router.delete("/:chatId/messages/:messageId/pin",
   [
     param("chatId")
@@ -923,7 +999,7 @@ router.delete("/:chatId/messages/:messageId/pin",
       const { chatId, messageId } = req.params;
       const userId = req.user.phone_number;
 
-      const { chat, allowed } = await canManagePins(chatId, userId);
+      const { chat, allowed } = await canManagePins(chatId, req.user);
       if (!chat) return res.status(404).json({ error: "Chat not found" });
       if (!allowed) {
         return res.status(403).json({
@@ -949,7 +1025,6 @@ router.delete("/:chatId/messages/:messageId/pin",
 
       return res.status(200).json({ message: "Message unpinned" });
     } catch (error) {
-      console.error("Unpin message error:", error);
       return res.status(500).json({ error: error.message });
     }
   });

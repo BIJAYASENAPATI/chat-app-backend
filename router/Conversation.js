@@ -8,6 +8,7 @@ const authN = require("../middleware/authN");
 
 router.use(authN);
 
+
 // ==================================================
 // BLOCK CHECK
 // Check whether either user has blocked the other
@@ -23,6 +24,7 @@ async function isBlockedBetween(userA, userB) {
 
   return !!block;
 }
+
 
 // ==================================================
 // MESSAGE PRIVACY
@@ -40,6 +42,7 @@ function maskDeleted(message) {
 
   return plain;
 }
+
 
 // ==================================================
 // PARTICIPANT PRIVACY
@@ -74,27 +77,13 @@ function maskParticipantPrivacy(chatInstance, requesterId) {
 // No cron job is required.
 //
 // Whenever the user reads their conversation list or a specific conversation, expired pin/mute settings  are automatically cleared.
-//
-// Pin:
-//   pinned_until < now
-//       -> is_pinned = false
-//       -> pinned_until = null
-//
-// Timed mute:
-//   mute_until < now
-//       -> is_muted = false
-//       -> mute_until = null
-//
-// "always" mute:
-//   mute_until = null
-//       -> never expires automatically.
 
 async function expireStaleFlags(userId) {
   const now = new Date();
 
+
   // --------------------------------------------------
   // Expire pins
-
   await ChatParticipant.update(
     { is_pinned: false, pinned_until: null, },
     {
@@ -108,9 +97,9 @@ async function expireStaleFlags(userId) {
     }
   );
 
+
   // --------------------------------------------------
   // Expire timed mutes
-
   await ChatParticipant.update(
     { is_muted: false, mute_until: null, },
     {
@@ -150,10 +139,10 @@ async function findDirectChatBetween(userA, userB) {
   );
 }
 
+
 // ==================================================
 // FIND SELF CHAT
 // Notes-to-self / Message Yourself
-
 async function findSelfChat(userId) {
   const chats = await Chat.findAll({
     where: { chat_type: "DIRECT", },
@@ -174,9 +163,9 @@ async function findSelfChat(userId) {
   );
 }
 
+
 // ==================================================
 // FRIENDSHIP CHECK
-
 async function areFriends(userA, userB) {
   const friendship = await FriendRequest.findOne({
     where: {
@@ -191,12 +180,12 @@ async function areFriends(userA, userB) {
   return !!friendship;
 }
 
+
 // ==================================================
 // POST /conversation
 //
 // Creates a DIRECT conversation or returns the
 // existing conversation.
-
 router.post("/", async (req, res) => {
   try {
     const me = req.user.phone_number;
@@ -239,7 +228,7 @@ router.post("/", async (req, res) => {
       await ChatParticipant.create({
         chat_id: selfChat.id,
         user_id: me,
-        role: "MEMBER",
+        role: null,
       });
 
       const fullSelfChat = await Chat.findByPk(
@@ -321,14 +310,14 @@ router.post("/", async (req, res) => {
       });
     }
 
+
     // ==================================================
     // CREATE DIRECT CHAT
-
     const chat = await Chat.create({ chat_type: "DIRECT", created_by: me, });
 
     await ChatParticipant.bulkCreate([
-      { chat_id: chat.id, user_id: me, role: "MEMBER", },
-      { chat_id: chat.id, user_id: receiver, role: "MEMBER", },
+      { chat_id: chat.id, user_id: me, role: null },
+      { chat_id: chat.id, user_id: receiver, role: null },
     ]);
 
     const fullChat = await Chat.findByPk(
@@ -351,17 +340,16 @@ router.post("/", async (req, res) => {
     });
   } catch (error) {
     console.error("POST /conversation error:", error);
-
     return res.status(400).json({ error: error.message, });
   }
 });
+
 
 // ==================================================
 // GET /conversation
 //
 // Before returning data, expired pins and timed mutes
 // belonging to the current user are automatically cleared.
-
 router.get("/", async (req, res) => {
   try {
     const me = req.user.phone_number;
@@ -406,11 +394,8 @@ router.get("/", async (req, res) => {
     // --------------------------------------------------
     // PRIVACY MASK
     //
-    // Current user:
-    //   sees their own mute/pin/archive state.
-    //
-    // Other participant:
-    //   only role + joined_at.
+    // Current user: sees their own mute/pin/archive state.
+    // Other participant:  only role + joined_at.
 
     const conversations = user ? user.chats.map((chat) => maskParticipantPrivacy(chat, me)) : [];
 
@@ -422,13 +407,13 @@ router.get("/", async (req, res) => {
   }
 });
 
+
 // ==================================================
 // GET /conversation/:id
 //
 // Returns one DIRECT conversation.
 //
 // Also performs lazy expiry for the current user.
-
 router.get("/:id", async (req, res) => {
   try {
     const me = req.user.phone_number;
@@ -461,25 +446,21 @@ router.get("/:id", async (req, res) => {
       return res.status(404).json({ error: "Conversation not found", });
     }
 
-    // --------------------------------------------------
     // VERIFY MEMBERSHIP
-
-    const ids = chat.participants.map( (participant) => participant.phone_number );
+    const ids = chat.participants.map((participant) => participant.phone_number);
 
     if (!ids.includes(me)) {
       return res.status(403).json({ error: "You are not part of this conversation", });
     }
 
-    // --------------------------------------------------
     // PRIVACY MASK
 
-    return res.status(200).json( maskParticipantPrivacy(chat, me) );
+    return res.status(200).json(maskParticipantPrivacy(chat, me));
   } catch (error) {
-    // console.error( "GET /conversation/:id error:", error );
-
     return res.status(500).json({ error: error.message, });
   }
 });
+
 
 // ==================================================
 // GET /conversation/:id/messages
@@ -488,14 +469,24 @@ router.get("/:id", async (req, res) => {
 //
 // No changes to mute/pin/archive privacy are required
 // here because ChatParticipant is not returned.
-
 router.get("/:id/messages", async (req, res) => {
   try {
     const conversationId = req.params.id;
 
-    // --------------------------------------------------
-    // VERIFY USER IS A PARTICIPANT
+    // ==================================================
+    // VERIFY THIS IS A DIRECT CONVERSATION
+    const conversation = await Chat.findOne({
+      where: {
+        id: conversationId,
+        chat_type: "DIRECT",
+      },
+    });
 
+    if (!conversation) {
+      return res.status(404).json({ error: "DIRECT conversation not found", });
+    }
+
+    // VERIFY USER IS A PARTICIPANT
     const member = await ChatParticipant.findOne({
       where: {
         chat_id: conversationId,
@@ -507,16 +498,12 @@ router.get("/:id/messages", async (req, res) => {
       return res.status(403).json({ error: "You are not part of this conversation", });
     }
 
-    // --------------------------------------------------
     // PAGINATION
-
-    const limit = Math.min( parseInt(req.query.limit) || 50, 100 );
-
+    const limit = Math.min(parseInt(req.query.limit) || 50, 100);
     const offset = parseInt(req.query.offset) || 0;
 
     // --------------------------------------------------
     // FETCH MESSAGES
-
     const messages = await Message.findAll({
       where: { chat_id: conversationId, },
 
@@ -543,19 +530,19 @@ router.get("/:id/messages", async (req, res) => {
           include: [
             {
               model: User,
-              attributes: [ "phone_number", "display_name", ],
+              attributes: ["phone_number", "display_name",],
             },
           ],
         },
       ],
 
-      order: [ ["created_at", "ASC"], ],
+      order: [["created_at", "ASC"],],
 
       limit,
       offset,
     });
 
-    return res.status(200).json( messages.map(maskDeleted) );
+    return res.status(200).json(messages.map(maskDeleted));
   } catch (error) {
     return res.status(500).json({ error: error.message, });
   }

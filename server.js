@@ -35,11 +35,16 @@ const messageRoutes = require("./router/message");
 const userRoutes = require("./router/user");
 const uploadRoutes = require("./router/upload");
 const friendRequestRoutes = require("./router/friend-request");
-const conversationRoutes = require("./router/conversation");
+const conversationRoutes = require("./router/Conversation");
 const forwardRoutes = require("./router/forward");
 const notificationRoutes = require("./router/notification");
 const blockRoutes = require("./router/block");
 const callRoutes = require("./router/call");
+const reportRouter = require("./router/report");
+const adminReportRouter = require("./router/admin-report");
+const adminModerationRouter = require("./router/admin-moderation");
+const warningRouter = require("./router/warning");
+
 
 // PUBLIC HEALTH ROUTE
 app.get("/", (req, res) => {
@@ -58,7 +63,11 @@ app.use("/forward", forwardRoutes);              // POST /forward
 app.use("/notifications", notificationRoutes);
 app.use("/block", blockRoutes);
 app.use("/api/calls", callRoutes);
-app.use( "/", userRoutes );
+app.use("/", userRoutes);
+app.use("/reports", reportRouter);
+app.use( "/admin/reports", adminReportRouter );
+app.use( "/admin", adminModerationRouter );
+app.use( "/warnings", warningRouter );
 
 
 // MULTER / GENERAL ERROR HANDLER
