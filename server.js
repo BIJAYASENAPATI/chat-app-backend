@@ -1,5 +1,9 @@
 require("dotenv").config();
 
+const validateEnv = require("./utils/validateEnv");
+const { verifyMailConnection, } = require("./utils/mailer");
+validateEnv();
+
 const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
@@ -65,9 +69,9 @@ app.use("/block", blockRoutes);
 app.use("/api/calls", callRoutes);
 app.use("/", userRoutes);
 app.use("/reports", reportRouter);
-app.use( "/admin/reports", adminReportRouter );
-app.use( "/admin", adminModerationRouter );
-app.use( "/warnings", warningRouter );
+app.use("/admin/reports", adminReportRouter);
+app.use("/admin", adminModerationRouter);
+app.use("/warnings", warningRouter);
 
 
 // MULTER / GENERAL ERROR HANDLER
@@ -93,17 +97,33 @@ app.use((err, req, res, next) => {
 
 const PORT = process.env.PORT;
 
-// app.listen(PORT, () => {
-//   console.log(`🚀 Server is running on http://localhost:${PORT}`);
-// });
-
-
-
 const server = http.createServer(app);
 const initSocket = require("./socket");
 
 initSocket(server);
 
-server.listen(PORT, () => {
-  console.log(`🚀 Server (HTTP + Socket.IO) is running on http://localhost:${PORT}`);
-});
+// server.listen(PORT, () => {
+//   console.log(`🚀 Server (HTTP + Socket.IO) is running on http://localhost:${PORT}`);
+// });
+
+
+
+// ============================================================
+// START SERVER
+async function startServer() {
+  try {
+
+    // Verify Gmail / Nodemailer connection before accepting requests
+    await verifyMailConnection();
+
+    server.listen(PORT, () => {
+      console.log( `🚀 Server (HTTP + Socket.IO) is running on http://localhost:${PORT}` );
+    });
+
+  } catch (error) {
+    console.error( "❌ Server startup failed:", error.message );
+    process.exit(1);
+  }
+}
+
+startServer();

@@ -11,7 +11,8 @@ const authN = require("../middleware/authN");
 const { User, RefreshToken, PasswordResetToken, Sequelize, } = require("../db/db");
 
 const { Op } = Sequelize;
-const { strictLimiter, } = require("../middleware/rateLimiter");
+const { strictLimiter, verifyEmailOtpLimiter, resendEmailOtpLimiter, } = require("../middleware/rateLimiter");
+const { generateOtp, hashOtp, getOtpExpiry, } = require("../utils/emailOtp");
 
 const validate = require("../middleware/validate");
 const validators = require("../middleware/validators");
@@ -86,22 +87,31 @@ router.post("/signup", strictLimiter,
     try {
       const { phone_number, display_name, email, password, } = req.body;
 
-      const existing = await User.findOne({
+      const existingUser = await User.findOne({
         where: {
-          phone_number,
+          [Op.or]: [
+            { phone_number },
+            { email },
+          ],
         },
       });
 
-      if (existing) {
-        return res.status(409).json({ error: "Phone number already registered", });
+      if (existingUser) {
+        if (existingUser.phone_number === phone_number) {
+          return res.status(409).json({ error: "Phone number already registered", });
+        }
+
+        if (existingUser.email === email) {
+          return res.status(409).json({ error: "Email already registered", });
+        }
       }
 
       const hashedPassword = await bcrypt.hash(password, 10);
 
       //  Email Verification
-      const rawVerificationToken = crypto.randomBytes(32).toString("hex");
-      const verificationTokenHash = hashToken(rawVerificationToken);
-      const verificationExpires = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
+      const otp = generateOtp();
+      const otpHash = hashOtp(otp);
+      const otpExpiry = getOtpExpiry();
 
       const newUser = await User.create({
         phone_number,
@@ -110,18 +120,267 @@ router.post("/signup", strictLimiter,
         password: hashedPassword,
 
         email_verified: false,
-        verification_token: verificationTokenHash,
-        verification_expires: verificationExpires,
+        verification_token: otpHash,
+        verification_expires: otpExpiry,
+        verification_attempts: 0,
       });
 
-      const frontendUrl = process.env.FRONTEND_URL || "http://localhost:5173";
-      const verificationLink = `${frontendUrl}/verify-email?token=${rawVerificationToken}`;
+      // ========================================================
+      // SEND VERIFICATION EMAIL
+      try {
+        await sendEmailVerificationEmail(newUser.email, otp);
+      } catch (mailError) {
+        console.error("Signup verification email failed:", mailError.message);
 
-      await sendEmailVerificationEmail(newUser.email, verificationLink);
+        // The OTP was never delivered.
+        // Invalidate it so an undelivered OTP cannot remain active.
+        newUser.verification_token = null;
+        newUser.verification_expires = null;
+        newUser.verification_attempts = 0;
 
-      return res.status(201).json({ message: "User registered successfully. Please verify your email before logging in.", });
+        await newUser.save();
+
+        return res.status(503).json({
+          error: "Account created, but verification email could not be sent.",
+          message: "Please request a new verification OTP.",
+          code: "VERIFICATION_EMAIL_FAILED",
+        });
+      }
+
+      // ========================================================
+      // SUCCESS
+      return res.status(201).json({ message: "Account created. Verification OTP sent to your email. OTP expires in 60 seconds.", });
+    } catch (error) {
+      return res.status(500).json({ error: error.message, });
+    }
+  }
+);
+
+
+// ============================================================
+// POST /auth/verify-email-otp
+router.post("/verify-email-otp", verifyEmailOtpLimiter,
+
+  [
+    body("email")
+      .trim()
+      .isEmail()
+      .withMessage("A valid email is required")
+      .normalizeEmail(),
+
+    body("otp")
+      .trim()
+      .notEmpty()
+      .withMessage("OTP is required")
+      .bail()
+      .matches(/^\d{6}$/)
+      .withMessage("OTP must be exactly 6 digits"),
+
+    validate,
+  ],
+
+  async (req, res) => {
+    try {
+      const { email, otp } = req.body;
+
+      // ========================================================
+      // 1. Find user by email
+      const user = await User.unscoped().findOne({
+        where: { email },
+      });
+
+      if (!user) {
+        return res.status(400).json({ error: "Invalid verification request", });
+      }
+
+      // ========================================================
+      // 2. Already verified
+      if (user.email_verified === true) {
+        return res.status(200).json({ message: "Email is already verified.", });
+      }
+
+      // ========================================================
+      // 3. Active OTP must exist
+      if (!user.verification_token || !user.verification_expires) {
+        return res.status(400).json({ error: "No active verification OTP. Please request a new OTP.", });
+      }
+
+      // ========================================================
+      // 4. CHECK OTP EXPIRATION
+      if (new Date(user.verification_expires) <= new Date()) {
+
+        // Remove expired OTP data.
+        // The user stays unverified and can request a new OTP.
+        user.verification_token = null;
+        user.verification_expires = null;
+        user.verification_attempts = 0;
+
+        await user.save();
+
+        return res.status(400).json({
+          error: "Verification OTP has expired. Please request a new OTP.",
+          code: "OTP_EXPIRED",
+        });
+      }
+
+      // ========================================================
+      // 5. Hash submitted OTP
+      const submittedOtpHash = hashOtp(otp);
+
+      // ========================================================
+      // 6. Compare OTP hash
+      if (submittedOtpHash !== user.verification_token) {
+
+        user.verification_attempts += 1;
+
+        // ========================================================
+        // Maximum 5 wrong attempts
+        if (user.verification_attempts >= 5) {
+
+          user.verification_token = null;
+          user.verification_expires = null;
+
+          await user.save();
+
+          return res.status(429).json({ error: "Too many invalid OTP attempts. Please request a new OTP.", });
+        }
+
+        await user.save();
+
+        return res.status(400).json({
+          error: "Invalid verification OTP.",
+          attempts_remaining: 5 - user.verification_attempts,
+        });
+      }
+
+      // ========================================================
+      // 7. Mark email verified
+      user.email_verified = true;
+
+      // OTP is single-use
+      user.verification_token = null;
+      user.verification_expires = null;
+
+      // Reset failed OTP attempts
+      user.verification_attempts = 0;
+
+      await user.save();
+
+      // ========================================================
+      // 8. Success response
+      return res.status(200).json({ message: "Email verified successfully. You can now log in.", });
 
     } catch (error) {
+      console.error("POST /auth/verify-email-otp error:", error);
+      return res.status(500).json({ error: error.message, });
+    }
+  }
+);
+
+
+// ============================================================
+// POST /auth/resend-email-otp
+router.post("/resend-email-otp", resendEmailOtpLimiter,
+
+  [
+    body("email")
+      .trim()
+      .isEmail()
+      .withMessage("A valid email is required")
+      .normalizeEmail(),
+
+    validate,
+  ],
+
+  async (req, res) => {
+    try {
+      const { email } = req.body;
+
+      // ========================================================
+      // 1. Safe generic response
+      const genericResponse = {
+        message: "If the email is registered and unverified, a new verification OTP has been sent.",
+        expires_in: 60,
+      };
+
+
+      // ========================================================
+      // 2. Find user
+      const user = await User.findOne({ where: { email }, });
+
+      // ========================================================
+      // 3. Do not reveal whether unknown email exists
+      if (!user) {
+        return res.status(200).json(genericResponse);
+      }
+
+      // ========================================================
+      // 4. Already verified
+      if (user.email_verified === true) {
+        return res.status(200).json({ message: "Email is already verified.", });
+      }
+
+      // ========================================================
+      // 5. Resend cooldown
+      // Do not send another OTP while the current one is still valid
+      if (user.verification_expires && new Date(user.verification_expires) > new Date()) {
+        const retryAfter = Math.ceil(
+          (
+            new Date(user.verification_expires).getTime() -
+            Date.now()
+          ) / 1000
+        );
+
+        return res.status(429).json({
+          error: "Please wait before requesting another OTP.",
+          retry_after: retryAfter,
+        });
+      }
+
+      // ========================================================
+      // 6. Generate NEW OTP
+      const newOtp = generateOtp();
+      const newOtpHash = hashOtp(newOtp);
+      const newOtpExpiry = getOtpExpiry();
+
+
+      // ========================================================
+      // 7. Replace previous OTP
+      // This immediately invalidates the old OTP
+      user.verification_token = newOtpHash;
+      user.verification_expires = newOtpExpiry;
+      user.verification_attempts = 0;
+
+      await user.save();
+
+
+      // ========================================================
+      // 8. Send NEW OTP
+      try {
+        await sendEmailVerificationEmail(user.email, newOtp);
+
+      } catch (mailError) {
+        console.error("Resend verification email failed:", mailError.message);
+
+        // Invalidate OTP because it was not delivered
+        user.verification_token = null;
+        user.verification_expires = null;
+        user.verification_attempts = 0;
+
+        await user.save();
+
+        return res.status(503).json({
+          error: "Verification email could not be sent.",
+          message: "Please try requesting a new OTP later.",
+          code: "VERIFICATION_EMAIL_FAILED",
+        });
+      }
+
+      // 9. Response
+      return res.status(200).json(genericResponse);
+
+    } catch (error) {
+      console.error("POST /auth/resend-email-otp error:", error);
       return res.status(500).json({ error: error.message, });
     }
   }
@@ -172,17 +431,18 @@ router.post("/login", strictLimiter,
         return res.status(403).json({ error: "This account has been disabled", });
       }
 
-      const isMatch = await bcrypt.compare(
-        password,
-        user.password
-      );
+      const isMatch = await bcrypt.compare(password, user.password);
 
       if (!isMatch) {
         return res.status(400).json({ error: "Invalid phone number/email or password", });
       }
 
       if (user.email_verified !== true) {
-        return res.status(403).json({ error: "Please verify your email before logging in.", });
+        return res.status(403).json({
+          error: "Email not verified.",
+          message: "Please verify your email before logging in.",
+          code: "EMAIL_NOT_VERIFIED",
+        });
       }
 
 
@@ -231,20 +491,14 @@ router.post("/login", strictLimiter,
         last_seen: new Date(),
       });
 
-      const accessToken = signAccessToken(
-        user
-      );
+      const accessToken = signAccessToken(user);
 
-      const refreshToken = await issueRefreshToken(
-        user.phone_number
-      );
+      const refreshToken = await issueRefreshToken(user.phone_number);
 
       return res.status(200).json({
         message: "Login successful",
-
         accessToken,
         refreshToken,
-
         expiresIn: ACCESS_TOKEN_EXPIRES_IN,
       });
 
@@ -256,62 +510,13 @@ router.post("/login", strictLimiter,
 
 
 // ============================================================
-// PHASE - VERIFY EMAIL
-router.get("/verify-email", async (req, res) => {
-  try {
-    const token = req.query.token;
-
-    // Token must exist
-    if (!token) {
-      return res.status(400).json({ error: "Verification token is required", });
-    }
-
-    // Hash raw token received from verification link
-    const tokenHash = hashToken(token);
-
-    // Find user using hashed verification token
-    const user = await User.findOne({
-      where: {
-        verification_token: tokenHash,
-      },
-    });
-
-    if (!user) {
-      return res.status(400).json({ error: "Invalid verification token", });
-    }
-
-    // Check token expiration
-    if (!user.verification_expires || new Date(user.verification_expires) <= new Date()) {
-      return res.status(400).json({ error: "Verification token has expired", });
-    }
-
-    // Mark email verified
-    user.email_verified = true;
-
-    // Verification token is single-use
-    user.verification_token = null;
-    user.verification_expires = null;
-
-    await user.save();
-
-    return res.status(200).json({ message: "Email verified successfully. You can now log in.", });
-
-  } catch (error) {
-    console.error("Verify email error:", error);
-    return res.status(500).json({ error: error.message, });
-  }
-}
-);
-
-
-// ============================================================
 // POST /auth/refresh
 router.post("/refresh",
 
   [
     body("refreshToken")
       .notEmpty()
-      .withMessage( "refreshToken is required" ),
+      .withMessage("refreshToken is required"),
 
     validate,
   ],
@@ -319,8 +524,7 @@ router.post("/refresh",
   async (req, res) => {
     try {
       const { refreshToken, } = req.body;
-
-      const tokenHash = hashToken( refreshToken );
+      const tokenHash = hashToken(refreshToken);
 
       const existing = await RefreshToken.findOne({
         where: { token_hash: tokenHash, },
@@ -331,8 +535,7 @@ router.post("/refresh",
       }
 
       // Token already used/revoked
-      if ( existing.revoked_at ) {
-
+      if (existing.revoked_at) {
         await RefreshToken.update(
           { revoked_at: new Date(), },
           {
@@ -350,11 +553,7 @@ router.post("/refresh",
       }
 
       // Expired refresh token
-      if (
-        new Date( existing.expires_at ) <=
-        new Date()
-      ) {
-
+      if (new Date(existing.expires_at) <= new Date()) {
         await existing.update({
           revoked_at: new Date(),
         });
@@ -372,8 +571,30 @@ router.post("/refresh",
       }
 
       // User still active
-      if ( user.is_active === false ) {
+      if (user.is_active === false) {
         return res.status(403).json({ error: "This account has been disabled", });
+      }
+
+      // ============================================================
+      // EMAIL MUST STILL BE VERIFIED
+      if (user.email_verified !== true) {
+
+        // Revoke all active refresh-token sessions
+        await RefreshToken.update(
+          { revoked_at: new Date(), },
+          {
+            where: {
+              user_id: user.phone_number,
+              revoked_at: null,
+            },
+          }
+        );
+
+        return res.status(403).json({
+          error: "Email not verified.",
+          message: "Please verify your email before continuing.",
+          code: "EMAIL_NOT_VERIFIED",
+        });
       }
 
       // ============================================================
@@ -457,7 +678,7 @@ router.post("/logout",
   [
     body("refreshToken")
       .notEmpty()
-      .withMessage( "refreshToken is required" ),
+      .withMessage("refreshToken is required"),
 
     validate,
   ],
@@ -465,7 +686,7 @@ router.post("/logout",
   async (req, res) => {
 
     try {
-      const tokenHash = hashToken( req.body.refreshToken );
+      const tokenHash = hashToken(req.body.refreshToken);
 
       await RefreshToken.update(
         { revoked_at: new Date(), },
@@ -509,7 +730,7 @@ router.put("/change-password", authN, strictLimiter,
 
       const user = await User
         .scope("withPassword")
-        .findByPk( req.user.phone_number );
+        .findByPk(req.user.phone_number);
 
       if (!user) {
         return res.status(404).json({ error: "User not found", });
@@ -653,7 +874,7 @@ router.post("/reset-password", strictLimiter,
         return res.status(400).json({ error: "Invalid or already used reset token", });
       }
 
-      if ( new Date(resetToken.expires_at) <= new Date() ) {
+      if (new Date(resetToken.expires_at) <= new Date()) {
         await resetToken.update({
           used_at: new Date(),
         });
@@ -663,7 +884,7 @@ router.post("/reset-password", strictLimiter,
 
       const user = await User
         .scope("withPassword")
-        .findByPk( resetToken.user_id );
+        .findByPk(resetToken.user_id);
 
       if (!user) {
         return res.status(400).json({ error: "Invalid reset token", });
@@ -673,8 +894,7 @@ router.post("/reset-password", strictLimiter,
         return res.status(403).json({ error: "This account has been disabled", });
       }
 
-      user.password = await bcrypt.hash( newPassword, 10 );
-
+      user.password = await bcrypt.hash(newPassword, 10);
       await user.save();
 
       // Mark reset token as consumed

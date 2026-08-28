@@ -8,6 +8,7 @@ module.exports = (sequelize, DataTypes) => {
       email_verified: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, },
       verification_token: { type: DataTypes.STRING, allowNull: true, },
       verification_expires: { type: DataTypes.DATE, allowNull: true, },
+      verification_attempts: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0, },
       password: { type: DataTypes.STRING, allowNull: false, },
       avatar_url: { type: DataTypes.STRING, allowNull: true, },
       status_bio: { type: DataTypes.STRING, allowNull: false, defaultValue: "Hey there! I am using Chat", },
@@ -55,7 +56,11 @@ module.exports = (sequelize, DataTypes) => {
       // Never send the password hash back in API responses
       defaultScope: {
         attributes: {
-          exclude: ["password", "verification_token",],
+          exclude: [
+            "password",
+            "verification_token",
+            "verification_attempts",
+          ],
         },
       },
       scopes: {
