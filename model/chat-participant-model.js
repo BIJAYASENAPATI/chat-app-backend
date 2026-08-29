@@ -18,6 +18,7 @@ module.exports = (sequelize, DataTypes) => {
       is_pinned: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, },
       pinned_until: { type: DataTypes.DATE, allowNull: true, },
       mute_until: { type: DataTypes.DATE, allowNull: true, },
+      last_read_message_id: { type: DataTypes.INTEGER, allowNull: true, defaultValue: null, },
     },
     {
       tableName: "chat_participants",

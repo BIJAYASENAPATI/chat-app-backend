@@ -500,76 +500,212 @@ function initSocket(httpServer) {
         socket.on("messageSeen", async ({ chat_id, message_id }) => {
             try {
                 if (!chat_id) {
-                    return socket.emit("errorEvent", { error: "chat_id is required" });
+                    return socket.emit("errorEvent", {
+                        error: "chat_id is required",
+                    });
                 }
 
-                // Check chat membership
+
+                // ====================================================
+                // 1. VERIFY CHAT MEMBERSHIP
+                // ====================================================
                 const membership = await ChatParticipant.findOne({
-                    where: { chat_id, user_id: me }
+                    where: {
+                        chat_id,
+                        user_id: me,
+                    },
                 });
 
+
                 if (!membership) {
-                    return socket.emit("errorEvent", { error: "You are not a participant of this chat" });
+                    return socket.emit("errorEvent", {
+                        error: "You are not a participant of this chat",
+                    });
                 }
 
-                // If a specific message is being marked as READ
-                // check whether it belongs to the current user
-                if (message_id) {
 
+                // ====================================================
+                // 2. SPECIFIC MESSAGE READ
+                // ====================================================
+                if (message_id) {
                     const message = await Message.findOne({
-                        where: { id: message_id, chat_id }
+                        where: {
+                            id: message_id,
+                            chat_id,
+                        },
                     });
 
+
                     if (!message) {
-                        return socket.emit("errorEvent", { error: "Message not found" });
+                        return socket.emit("errorEvent", {
+                            error: "Message not found",
+                        });
                     }
+
 
                     // Sender cannot mark their own message as READ
                     if (message.sender_id === me) {
-                        return socket.emit("errorEvent", { error: "Sender cannot mark own message as READ" });
+                        return socket.emit("errorEvent", {
+                            error: "Sender cannot mark own message as READ",
+                        });
                     }
 
-                    // Already READ
-                    if (message.status === "READ") {
-                        return;
+
+                    // =================================================
+                    // 3. UPDATE PER-USER READ POINTER
+                    //
+                    // IMPORTANT:
+                    // Never allow the pointer to move backwards.
+                    // =================================================
+                    const incomingMessageId = Number(message.id);
+
+                    await ChatParticipant.update(
+                        {
+                            last_read_message_id: incomingMessageId,
+                        },
+                        {
+                            where: {
+                                chat_id,
+                                user_id: me,
+
+                                [Op.or]: [
+                                    {
+                                        last_read_message_id: null,
+                                    },
+                                    {
+                                        last_read_message_id: {
+                                            [Op.lt]: incomingMessageId,
+                                        },
+                                    },
+                                ],
+                            },
+                        }
+                    );
+
+
+                    // =================================================
+                    // 4. KEEP EXISTING MESSAGE STATUS BEHAVIOR
+                    //
+                    // The pointer above must be updated BEFORE this.
+                    // =================================================
+                    if (message.status !== "READ") {
+                        message.status = "READ";
+
+                        await message.save();
+
+
+                        const seenAt = new Date();
+
+                        io.to(`chat:${chat_id}`).emit("messageSeen",
+                            {
+                                chat_id,
+                                message_id: message.id,
+                                status: "READ",
+                                seenBy: me,
+                                seenAt,
+                            }
+                        );
                     }
-
-                    message.status = "READ";
-                    await message.save();
-                    const seenAt = new Date();
-
-                    // Notify everyone in this chat
-                    io.to(`chat:${chat_id}`).emit("messageSeen", {
-                        chat_id, message_id: message.id, status: "READ", seenBy: me, seenAt
-                    });
 
                     return;
                 }
 
-                // No message_id:
-                // Mark all unread messages from other users as READ
+
+                // ====================================================
+                // 5. NO message_id
+                //
+                // Means: "I have read everything currently in this chat."
+                // ====================================================
+                const latestMessage = await Message.findOne({
+                    where: { chat_id, },
+                    attributes: ["id",],
+
+                    order: [
+                        [
+                            "id",
+                            "DESC",
+                        ],
+                    ],
+                });
+
+
+                // Move read pointer to latest message currently
+                // present in the chat.
+                if (latestMessage) {
+                    const latestMessageId = Number(latestMessage.id);
+
+                    await ChatParticipant.update(
+                        {
+                            last_read_message_id: latestMessageId,
+                        },
+                        {
+                            where: {
+                                chat_id,
+                                user_id: me,
+
+                                [Op.or]: [
+                                    {
+                                        last_read_message_id: null,
+                                    },
+                                    {
+                                        last_read_message_id: {
+                                            [Op.lt]: latestMessageId,
+                                        },
+                                    },
+                                ],
+                            },
+                        }
+                    );
+                }
+
+
+                // ====================================================
+                // 6. KEEP EXISTING BULK READ UPDATE
+                // ====================================================
                 const where = {
                     chat_id,
-                    sender_id: { [Op.ne]: me },
-                    status: { [Op.ne]: "READ" }
+
+                    sender_id: {
+                        [Op.ne]: me,
+                    },
+
+                    status: {
+                        [Op.ne]: "READ",
+                    },
                 };
 
                 const seenAt = new Date();
 
                 const [count] = await Message.update(
-                    { status: "READ" },
-                    { where }
+                    {
+                        status: "READ",
+                    },
+                    {
+                        where,
+                    }
                 );
 
+
                 if (count > 0) {
-                    io.to(`chat:${chat_id}`).emit("messageSeen", {
-                        chat_id, message_id: null, status: "READ", seenBy: me, seenAt
-                    });
+                    io.to(`chat:${chat_id}`).emit("messageSeen",
+                        {
+                            chat_id,
+                            message_id: null,
+                            status: "READ",
+                            seenBy: me,
+                            seenAt,
+                        }
+                    );
                 }
 
             } catch (err) {
                 console.error("messageSeen error:", err);
-                socket.emit("errorEvent", { error: err.message });
+
+                socket.emit("errorEvent",
+                    {
+                        error: err.message,
+                    }
+                );
             }
         });
 

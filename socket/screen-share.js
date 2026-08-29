@@ -28,7 +28,7 @@ const { relayToUser, getBusyInfo, } = require("../utils/call-helper");
 // ============================================================
 // CHECK SAME ACTIVE 1:1 CALL
 
-function sameActiveSession( userA, userB) {
+function sameActiveSession(userA, userB) {
 
     const a = getBusyInfo(userA);
     const b = getBusyInfo(userB);
