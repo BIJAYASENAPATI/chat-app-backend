@@ -8,6 +8,7 @@ const authN = require("../middleware/authN");
 const validate = require("../middleware/validate");
 
 const { getIO } = require("../socket");
+const { emitNewNotification } = require("../socket/notificationEvents");
 
 router.use(authN);
 
@@ -98,7 +99,7 @@ router.post("/users/:userId/warn",
             });
 
             // Notify warned user
-            await Notification.create({
+            const notification = await Notification.create({
                 user_id: targetUserId,
                 type: "ACCOUNT_WARNING",
                 report_id: report_id || null,
@@ -108,6 +109,9 @@ router.post("/users/:userId/warn",
                 is_read: false,
                 is_mention: false,
             });
+
+            const io = getIO();
+            emitNewNotification(io, targetUserId, notification);
 
             await AdminAuditLog.create({
                 admin_id: adminId,
@@ -237,7 +241,7 @@ router.post("/users/:userId/suspend",
 
             // ========================================================
             // 6. Notify suspended user
-            await Notification.create({
+            const suspendNotif = await Notification.create({
                 user_id: targetUserId,
                 type: "ACCOUNT_SUSPENDED",
                 report_id: report_id || null,
@@ -247,6 +251,9 @@ router.post("/users/:userId/suspend",
                 is_read: false,
                 is_mention: false,
             });
+
+            const io = getIO();
+            emitNewNotification(io, targetUserId, suspendNotif);
 
 
             // ========================================================
@@ -266,8 +273,6 @@ router.post("/users/:userId/suspend",
 
             // ========================================================
             // 8. Disconnect all active Socket.IO connections
-            const io = getIO();
-
             io.in(
                 `user:${targetUserId}`
             ).disconnectSockets(true);
@@ -408,7 +413,7 @@ router.post("/users/:userId/ban",
 
 
             // 7. Notify banned user
-            await Notification.create({
+            const banNotif = await Notification.create({
                 user_id: targetUserId,
                 type: "ACCOUNT_BANNED",
                 report_id: report_id || null,
@@ -419,11 +424,12 @@ router.post("/users/:userId/ban",
                 is_mention: false,
             });
 
+            const io = getIO();
+            emitNewNotification(io, targetUserId, banNotif);
+
 
             // ========================================================
             // 8. Disconnect all active Socket.IO connections
-            const io = getIO();
-
             io.in(
                 `user:${targetUserId}`
             ).disconnectSockets(true);

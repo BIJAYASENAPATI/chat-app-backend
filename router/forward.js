@@ -36,6 +36,10 @@ router.post("/", async (req, res) => {
             return res.status(400).json({ error: "Cannot forward a deleted message" });
         }
 
+        if (original.type === "SYSTEM") {
+            return res.status(400).json({ error: "System messages cannot be forwarded" });
+        }
+
         const forwarded = await Message.create({
             chat_id,
             sender_id: me,

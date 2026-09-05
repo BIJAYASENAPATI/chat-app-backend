@@ -8,9 +8,10 @@ module.exports = (sequelize, DataTypes) => {
       sender_id: { type: DataTypes.STRING, allowNull: false, },
 
       type: {
-        type: DataTypes.ENUM("TEXT", "IMAGE", "VIDEO", "AUDIO", "DOCUMENT"),
+        type: DataTypes.ENUM("TEXT", "IMAGE", "VIDEO", "AUDIO", "DOCUMENT", "CALL", "SYSTEM"),
         allowNull: false, defaultValue: "TEXT",
       },
+
 
       // Text message OR Cloudinary URL
       content: { type: DataTypes.TEXT("long"), allowNull: false, },
@@ -73,6 +74,7 @@ module.exports = (sequelize, DataTypes) => {
     Message.hasMany(models.Message, { foreignKey: "reply_to_id", as: "replies", });
     Message.belongsTo(models.Message, { foreignKey: "forwarded_from_id", as: "forwardedFrom", });
     Message.hasMany(models.MessageReaction, { foreignKey: "message_id", as: "reactions", onDelete: "CASCADE", });
+    Message.hasMany(models.StarredMessage, { foreignKey: "message_id", as: "starredByUsers", onDelete: "CASCADE", });
   };
 
   return Message;

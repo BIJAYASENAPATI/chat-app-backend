@@ -2,10 +2,13 @@ const express = require("express");
 const router = express.Router();
 
 const { query, param, body } = require("express-validator");
-const { Report, User, Chat, Message, AdminAuditLog, } = require("../db/db");
+const { Report, User, Chat, Message, AdminAuditLog, Notification, } = require("../db/db");
 
 const authN = require("../middleware/authN");
 const validate = require("../middleware/validate");
+
+const { getIO } = require("../socket");
+const { emitNewNotification } = require("../socket/notificationEvents");
 
 router.use(authN);
 
@@ -284,25 +287,50 @@ router.patch("/:id/status",
 
 
             // ====================================================
-            // ADMIN AUDIT LOG
-            if (previousStatus !== status && status === "RESOLVED") {
-                await AdminAuditLog.create({
-                    admin_id: req.user.phone_number,
-                    action: "REPORT_RESOLVED",
-                    target_user_id: report.reported_user_id,
-                    report_id: report.id,
-                    reason: admin_note || null,
-                });
-            }
+            // ADMIN AUDIT LOG & NOTIFY REPORTER
+            if (previousStatus !== status) {
+                if (status === "RESOLVED") {
+                    await AdminAuditLog.create({
+                        admin_id: req.user.phone_number,
+                        action: "REPORT_RESOLVED",
+                        target_user_id: report.reported_user_id,
+                        report_id: report.id,
+                        reason: admin_note || null,
+                    });
+                } else if (status === "DISMISSED") {
+                    await AdminAuditLog.create({
+                        admin_id: req.user.phone_number,
+                        action: "REPORT_DISMISSED",
+                        target_user_id: report.reported_user_id,
+                        report_id: report.id,
+                        reason: admin_note || null,
+                    });
+                }
 
-            if (previousStatus !== status && status === "DISMISSED") {
-                await AdminAuditLog.create({
-                    admin_id: req.user.phone_number,
-                    action: "REPORT_DISMISSED",
-                    target_user_id: report.reported_user_id,
-                    report_id: report.id,
-                    reason: admin_note || null,
-                });
+                if (report.reporter_id) {
+                    try {
+                        const notif = await Notification.create({
+                            user_id: report.reporter_id,
+                            type: "REPORT_STATUS_UPDATED",
+                            report_id: report.id,
+                            chat_id: report.chat_id || null,
+                            message_id: report.message_id || null,
+                            body: `Your report status was updated to ${status.replace(/_/g, " ")}.`,
+                            is_read: false,
+                            is_mention: false,
+                        });
+
+                        const io = getIO();
+                        emitNewNotification(io, report.reporter_id, notif);
+                        io.to(`user:${report.reporter_id}`).emit("reportUpdated", {
+                            id: report.id,
+                            status: report.status,
+                            admin_note: report.admin_note,
+                        });
+                    } catch (notifErr) {
+                        console.error("Failed to notify reporter on status update:", notifErr);
+                    }
+                }
             }
 
             const updatedReport = await Report.findByPk(report.id, {

@@ -8,6 +8,8 @@ const { Report, User, Chat, ChatParticipant, Message, BlockedUser, Notification,
 
 const authN = require("../middleware/authN");
 const validate = require("../middleware/validate");
+const { getIO } = require("../socket/index");
+const { emitNewNotification } = require("../socket/notificationEvents");
 
 router.use(authN);
 
@@ -22,6 +24,7 @@ router.use(authN);
 router.post("/",
     [
         body("reported_user_id")
+            .optional({ nullable: true })
             .trim()
             .matches(/^\+91[6-9]\d{9}$/)
             .withMessage("reported_user_id must be a valid Indian mobile number with +91 country code"),
@@ -69,24 +72,46 @@ router.post("/",
     async (req, res) => {
         try {
             const reporterId = req.user.phone_number;
-            const { reported_user_id, chat_id, message_id, reason, description, block_user = false, } = req.body;
-
+            let { reported_user_id, chat_id, message_id, reason, description, block_user = false } = req.body;
 
             // ======================================================
-            // 1. Cannot report yourself
-            if (reported_user_id === reporterId) {
-                return res.status(400).json({ error: "You cannot report yourself", });
+            // 1. If message_id exists, validate message & auto-infer sender_id
+            let reportedMessage = null;
+
+            if (message_id) {
+                reportedMessage = await Message.findOne({
+                    where: {
+                        id: message_id,
+                        chat_id,
+                    },
+                });
+
+                if (!reportedMessage) {
+                    return res.status(404).json({ error: "Reported message not found in this chat" });
+                }
+
+                if (!reported_user_id) {
+                    reported_user_id = reportedMessage.sender_id;
+                } else if (reportedMessage.sender_id !== reported_user_id) {
+                    return res.status(400).json({ error: "Reported message was not sent by the reported user" });
+                }
             }
 
+            if (!reported_user_id) {
+                return res.status(400).json({ error: "reported_user_id is required" });
+            }
 
             // ======================================================
-            // 2. Reported user must exist
-            const reportedUser = await User.findByPk(
-                reported_user_id
-            );
+            // 2. Cannot report yourself
+            if (reported_user_id === reporterId) {
+                return res.status(400).json({ error: "You cannot report your own account or message" });
+            }
 
+            // ======================================================
+            // 3. Reported user must exist
+            const reportedUser = await User.findByPk(reported_user_id);
             if (!reportedUser) {
-                return res.status(404).json({ error: "Reported user not found", });
+                return res.status(404).json({ error: "Reported user not found" });
             }
 
 
@@ -156,45 +181,23 @@ router.post("/",
 
 
             // ======================================================
-            // 5. Validate reported message
-            let reportedMessage = null;
-
+            // 5. Prevent duplicate active report for same message by same reporter
             if (message_id) {
-                reportedMessage = await Message.findOne({
-                    where: {
-                        id: message_id,
-                        chat_id,
-                    },
-                });
-
-                if (!reportedMessage) {
-                    return res.status(404).json({ error: "Reported message not found in this chat", });
-                }
-
-                // Very important:
-                // message must actually belong to
-                // the reported user.
-                if (reportedMessage.sender_id !== reported_user_id) {
-                    return res.status(400).json({ error: "Reported message was not sent by the reported user", });
-                }
-
-
-                // ====================================================
-                // 6. Prevent duplicate active report
-                //    for same message by same reporter
                 const existingReport = await Report.findOne({
                     where: {
                         reporter_id: reporterId,
                         message_id,
-
                         status: {
-                            [Op.in]: ["PENDING", "UNDER_REVIEW",],
+                            [Op.in]: ["PENDING", "UNDER_REVIEW"],
                         },
                     },
                 });
 
                 if (existingReport) {
-                    return res.status(409).json({ error: "You already reported this message", report_id: existingReport.id, });
+                    return res.status(409).json({
+                        error: "You have already reported this message",
+                        report_id: existingReport.id,
+                    });
                 }
             }
 
@@ -227,7 +230,7 @@ router.post("/",
             );
 
             if (systemAdmins.length > 0) {
-                await Notification.bulkCreate(
+                const createdNotifications = await Notification.bulkCreate(
                     systemAdmins.map(
                         (admin) => ({
                             user_id: admin.phone_number,
@@ -241,6 +244,20 @@ router.post("/",
                         })
                     )
                 );
+
+                try {
+                    const io = getIO();
+                    createdNotifications.forEach((notif) => {
+                        emitNewNotification(
+                            io,
+                            notif.user_id,
+                            notif.toJSON ? notif.toJSON() : notif
+                        );
+                    });
+                    io.emit("newReportSubmitted", report.toJSON ? report.toJSON() : report);
+                } catch (sErr) {
+                    console.error("Failed to emit admin report notification socket event:", sErr.message);
+                }
             }
 
 

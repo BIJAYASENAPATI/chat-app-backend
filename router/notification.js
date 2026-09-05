@@ -2,7 +2,8 @@ const express = require("express");
 const router = express.Router();
 
 const { query, param, } = require("express-validator");
-const { Notification, } = require("../db/db");
+const { Notification, ChatParticipant, Message } = require("../db/db");
+const { Op } = require("sequelize");
 
 const authN = require("../middleware/authN");
 const validate = require("../middleware/validate");
@@ -24,6 +25,61 @@ const NOTIFICATION_TYPES = [
     "ACCOUNT_BANNED",
     "ACCOUNT_RESTORED",
 ];
+
+async function markChatMessagesAsSeenForUser(userId, chatId, messageId = null) {
+    try {
+        const participant = await ChatParticipant.findOne({
+            where: { chat_id: chatId, user_id: userId },
+        });
+
+        if (!participant) return;
+
+        let targetMessageId = messageId ? Number(messageId) : null;
+        if (!targetMessageId) {
+            const latestMessage = await Message.findOne({
+                where: { chat_id: chatId },
+                order: [["id", "DESC"]],
+            });
+            targetMessageId = latestMessage ? Number(latestMessage.id) : 0;
+        }
+
+        if (targetMessageId > Number(participant.last_read_message_id || 0)) {
+            await participant.update({ last_read_message_id: targetMessageId });
+        }
+
+        const where = {
+            chat_id: chatId,
+            sender_id: { [Op.ne]: userId },
+            status: { [Op.ne]: "READ" },
+        };
+
+        const seenAt = new Date();
+        const [count] = await Message.update({ status: "READ" }, { where });
+
+        try {
+            const { getIO } = require("../socket");
+            const io = getIO();
+            const seenPayload = {
+                chat_id: chatId,
+                message_id: targetMessageId || null,
+                status: "READ",
+                seenBy: userId,
+                seenAt,
+            };
+
+            io.to(`chat:${chatId}`).emit("messageSeen", seenPayload);
+
+            const allParticipants = await ChatParticipant.findAll({ where: { chat_id: chatId } });
+            allParticipants.forEach((p) => {
+                io.to(`user:${p.user_id}`).emit("messageSeen", seenPayload);
+            });
+        } catch (socketErr) {
+            console.warn("Failed to broadcast messageSeen from notification read:", socketErr.message);
+        }
+    } catch (err) {
+        console.error("markChatMessagesAsSeenForUser error:", err);
+    }
+}
 
 
 // ============================================================
@@ -110,15 +166,35 @@ router.get("/",
 // PATCH /notifications/read-all
 router.patch("/read-all", async (req, res) => {
     try {
+        const userId = req.user.phone_number;
+
+        const unreadNotifs = await Notification.findAll({
+            where: {
+                user_id: userId,
+                is_read: false,
+            },
+        });
+
         await Notification.update(
             { is_read: true, },
             {
                 where: {
-                    user_id: req.user.phone_number,
+                    user_id: userId,
                     is_read: false,
                 },
             }
         );
+
+        const chatIds = new Set();
+        unreadNotifs.forEach((n) => {
+            if (n.type === "NEW_MESSAGE" && n.chat_id) {
+                chatIds.add(n.chat_id);
+            }
+        });
+
+        for (const chatId of chatIds) {
+            await markChatMessagesAsSeenForUser(userId, chatId);
+        }
 
         return res.status(200).json({ message: "All notifications marked as read", });
 
@@ -158,6 +234,14 @@ router.patch("/:id/read",
 
             notification.is_read = true;
             await notification.save();
+
+            if (notification.type === "NEW_MESSAGE" && notification.chat_id) {
+                await markChatMessagesAsSeenForUser(
+                    req.user.phone_number,
+                    notification.chat_id,
+                    notification.message_id
+                );
+            }
 
             return res.status(200).json({ message: "Notification marked as read", data: notification, });
 

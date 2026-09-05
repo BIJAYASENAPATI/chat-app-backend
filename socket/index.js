@@ -1,7 +1,7 @@
 const { Server } = require("socket.io");
 const jwt = require("jsonwebtoken");
 
-const { User, Chat, ChatParticipant, Message, MessageReaction, Notification, BlockedUser, Sequelize, } = require("../db/db");
+const { User, Chat, ChatParticipant, Message, MessageReaction, StarredMessage, Notification, BlockedUser, RefreshToken, Sequelize, } = require("../db/db");
 
 const { Op } = Sequelize;
 
@@ -10,8 +10,13 @@ const { registerCallHandlers, handleCallDisconnect, } = require("./call");
 const { registerGroupCallHandlers, handleGroupCallDisconnect } = require("./group-call");
 const registerScreenShareHandlers = require("./screen-share");
 const { registerWhiteboardHandlers, handleWhiteboardDisconnect, } = require("./whiteboard");
+const { emitNewNotification } = require("./notificationEvents");
 
 let ioInstance = null;
+
+// In-memory store for active live-location sessions
+// key: `${chat_id}:${user_id}` → { chat_id, user_id, timer, expires_at }
+const liveLocationSessions = new Map();
 
 async function isDirectChatBlocked(chatId, userId) {
     const chat = await Chat.findByPk(chatId, {
@@ -213,6 +218,7 @@ function initSocket(httpServer) {
             // Personal room — lets the server reach this user by phone_number
             // regardless of which chat screen they currently have open.
             socket.join(`user:${me}`);
+            console.log("Joined personal room:", `user:${me}`, "socket:", socket.id);
 
             // Auto-join every chat this user already belongs to, so messages
             // arrive live without the client having to "join" each one manually.
@@ -280,6 +286,17 @@ function initSocket(httpServer) {
             }
         });
 
+        // leave → leave a chat room (e.g. after leaving group)
+        socket.on("leave", ({ chat_id }) => {
+            try {
+                if (chat_id) {
+                    socket.leave(`chat:${chat_id}`);
+                }
+            } catch (err) {
+                socket.emit("errorEvent", { error: err.message });
+            }
+        });
+
 
         // ============================================================
         // SEND MESSAGE
@@ -292,11 +309,11 @@ function initSocket(httpServer) {
 
                     // Check membership
                     const membership = await ChatParticipant.findOne({
-                        where: { chat_id, user_id: me, },
+                        where: { chat_id, user_id: me, is_left: false },
                     });
 
                     if (!membership) {
-                        return socket.emit("errorEvent", { error: "You are not a participant of this chat", });
+                        return socket.emit("errorEvent", { error: "You can't send messages to this group because you're no longer a participant." });
                     }
 
                     // ------------------------------------------------
@@ -348,8 +365,50 @@ function initSocket(httpServer) {
                     });
 
                     // ------------------------------------------------
-                    // BROADCAST MESSAGE
-                    io.to(`chat:${chat_id}`).emit("receiveMessage", message);
+                    // FETCH FULL MESSAGE WITH SENDER RELATION
+                    const fullMessage = await Message.findByPk(message.id, {
+                        include: [
+                            {
+                                model: User,
+                                as: "sender",
+                                attributes: [
+                                    "phone_number",
+                                    "display_name",
+                                    "avatar_url",
+                                ],
+                            },
+                            {
+                                model: Message,
+                                as: "repliedMessage",
+                                include: [
+                                    {
+                                        model: User,
+                                        as: "sender",
+                                        attributes: [
+                                            "phone_number",
+                                            "display_name",
+                                        ],
+                                    },
+                                ],
+                            },
+                            {
+                                model: MessageReaction,
+                                as: "reactions",
+                            },
+                        ],
+                    });
+
+                    // ------------------------------------------------
+                    // BROADCAST MESSAGE TO CHAT ROOM AND ALL PARTICIPANTS' USER ROOMS
+                    const allParticipants = await ChatParticipant.findAll({
+                        where: { chat_id },
+                    });
+
+                    const messagePayload = fullMessage || message;
+                    io.to(`chat:${chat_id}`).emit("receiveMessage", messagePayload);
+                    allParticipants.forEach((p) => {
+                        io.to(`user:${p.user_id}`).emit("receiveMessage", messagePayload);
+                    });
 
                     // ------------------------------------------------
                     // FIND OTHER PARTICIPANTS
@@ -380,29 +439,23 @@ function initSocket(httpServer) {
                     if (onlineParticipants.length > 0) {
                         await message.update({ status: "DELIVERED", });
 
-                        io.to(`chat:${chat_id}`).emit("messageDelivered",
-                            {
-                                chat_id,
-                                message_id: message.id,
-                                status: "DELIVERED",
-                            }
-                        );
+                        const deliveredPayload = {
+                            chat_id,
+                            message_id: message.id,
+                            status: "DELIVERED",
+                        };
+
+                        io.to(`chat:${chat_id}`).emit("messageDelivered", deliveredPayload);
+                        allParticipants.forEach((p) => {
+                            io.to(`user:${p.user_id}`).emit("messageDelivered", deliveredPayload);
+                        });
                     }
 
                     // ------------------------------------------------
-                    // OFFLINE NOTIFICATIONS
+                    // NOTIFICATIONS
                     const now = new Date();
 
-                    const offlineParticipants = otherParticipants.filter(
-                        (participant) => !onlineUsers.has(
-                            participant.user_id
-                        ) ||
-                            onlineUsers.get(
-                                participant.user_id
-                            ).size === 0
-                    );
-
-                    const notifyList = offlineParticipants.filter(
+                    const notifyList = otherParticipants.filter(
                         (participant) => {
                             const isMentioned = validMentions.includes(participant.user_id);
 
@@ -426,7 +479,7 @@ function initSocket(httpServer) {
                     );
 
                     if (notifyList.length > 0) {
-                        await Notification.bulkCreate(
+                        const createdNotifs = await Notification.bulkCreate(
                             notifyList.map(
                                 (participant) => {
                                     const isMentioned = validMentions.includes(participant.user_id);
@@ -445,8 +498,16 @@ function initSocket(httpServer) {
                                         is_mention: isMentioned,
                                     };
                                 }
-                            )
+                            ),
+                            { returning: true }
                         );
+
+                        if (Array.isArray(createdNotifs)) {
+                            createdNotifs.forEach((notif) => {
+                                const data = notif.toJSON ? notif.toJSON() : notif;
+                                emitNewNotification(io, data.user_id, data);
+                            });
+                        }
                     }
                 } catch (err) {
                     console.error("sendMessage error:", err);
@@ -495,6 +556,7 @@ function initSocket(httpServer) {
             }
         });
 
+
         // ============================================================
         // MESSAGE SEEN
         socket.on("messageSeen", async ({ chat_id, message_id }) => {
@@ -505,24 +567,21 @@ function initSocket(httpServer) {
                     });
                 }
 
-
                 // ====================================================
                 // 1. VERIFY CHAT MEMBERSHIP
                 // ====================================================
-                const membership = await ChatParticipant.findOne({
+                const participant = await ChatParticipant.findOne({
                     where: {
                         chat_id,
                         user_id: me,
                     },
                 });
 
-
-                if (!membership) {
+                if (!participant) {
                     return socket.emit("errorEvent", {
                         error: "You are not a participant of this chat",
                     });
                 }
-
 
                 // ====================================================
                 // 2. SPECIFIC MESSAGE READ
@@ -535,102 +594,110 @@ function initSocket(httpServer) {
                         },
                     });
 
-
                     if (!message) {
                         return socket.emit("errorEvent", {
                             error: "Message not found",
                         });
                     }
 
+                    // =================================================
+                    // 3. UPDATE PER-USER READ POINTER
+                    // =================================================
+                    const currentLastRead = Number(
+                        participant.last_read_message_id || 0
+                    );
 
-                    // Sender cannot mark their own message as READ
-                    if (message.sender_id === me) {
-                        return socket.emit("errorEvent", {
-                            error: "Sender cannot mark own message as READ",
+                    const incomingMessageId = Number(message.id);
+
+                    if (incomingMessageId > currentLastRead) {
+                        await participant.update({
+                            last_read_message_id: incomingMessageId,
                         });
                     }
 
+                    // Sender does not need to mark their own message READ.
+                    if (message.sender_id === me) {
+                        return;
+                    }
 
                     // =================================================
-                    // 3. UPDATE PER-USER READ POINTER
-                    //
-                    // IMPORTANT:
-                    // Never allow the pointer to move backwards.
+                    // 4. UPDATE MESSAGE STATUS
                     // =================================================
-                    const incomingMessageId = Number(message.id);
+                    message.status = "READ";
+                    await message.save();
 
-                    await ChatParticipant.update(
-                        {
-                            last_read_message_id: incomingMessageId,
-                        },
-                        {
-                            where: {
-                                chat_id,
-                                user_id: me,
+                    const seenAt = new Date();
 
-                                [Op.or]: [
-                                    {
-                                        last_read_message_id: null,
-                                    },
-                                    {
-                                        last_read_message_id: {
-                                            [Op.lt]: incomingMessageId,
-                                        },
-                                    },
-                                ],
-                            },
-                        }
-                    );
-
-
-                    // =================================================
-                    // 4. KEEP EXISTING MESSAGE STATUS BEHAVIOR
-                    //
-                    // The pointer above must be updated BEFORE this.
-                    // =================================================
-                    if (message.status !== "READ") {
-                        message.status = "READ";
-
-                        await message.save();
-
-
-                        const seenAt = new Date();
-
-                        io.to(`chat:${chat_id}`).emit("messageSeen",
+                    // Mark this user's notifications for this chat as read.
+                    try {
+                        await Notification.update(
                             {
-                                chat_id,
-                                message_id: message.id,
-                                status: "READ",
-                                seenBy: me,
-                                seenAt,
+                                is_read: true,
+                            },
+                            {
+                                where: {
+                                    chat_id,
+                                    user_id: me,
+                                    is_read: false,
+                                },
                             }
                         );
+
+                        emitNewNotification(io, me, {
+                            type: "NOTIFICATION_READ",
+                            chat_id,
+                        });
+                    } catch (nErr) {
+                        console.warn(
+                            "Error marking notifications read on messageSeen:",
+                            nErr.message
+                        );
                     }
+
+                    const seenPayload = {
+                        chat_id,
+                        message_id: message.id,
+                        status: "READ",
+                        seenBy: me,
+                        seenAt,
+                    };
+
+                    // Chat-room broadcast.
+                    io.to(`chat:${chat_id}`).emit(
+                        "messageSeen",
+                        seenPayload
+                    );
+
+                    // Personal-room broadcast for multi-device / reconnect state.
+                    const allParticipants = await ChatParticipant.findAll({
+                        where: { chat_id },
+                        attributes: ["user_id"],
+                    });
+
+                    allParticipants.forEach((p) => {
+                        io.to(`user:${p.user_id}`).emit(
+                            "messageSeen",
+                            seenPayload
+                        );
+                    });
 
                     return;
                 }
 
-
                 // ====================================================
                 // 5. NO message_id
                 //
-                // Means: "I have read everything currently in this chat."
+                // Means: user has read everything currently in chat.
                 // ====================================================
                 const latestMessage = await Message.findOne({
-                    where: { chat_id, },
-                    attributes: ["id",],
-
-                    order: [
-                        [
-                            "id",
-                            "DESC",
-                        ],
-                    ],
+                    where: {
+                        chat_id,
+                    },
+                    attributes: ["id"],
+                    order: [["id", "DESC"]],
                 });
 
-
-                // Move read pointer to latest message currently
-                // present in the chat.
+                // Monotonically move the user's read pointer forward.
                 if (latestMessage) {
                     const latestMessageId = Number(latestMessage.id);
 
@@ -658,7 +725,6 @@ function initSocket(httpServer) {
                     );
                 }
 
-
                 // ====================================================
                 // 6. KEEP EXISTING BULK READ UPDATE
                 // ====================================================
@@ -685,27 +751,65 @@ function initSocket(httpServer) {
                     }
                 );
 
-
-                if (count > 0) {
-                    io.to(`chat:${chat_id}`).emit("messageSeen",
+                // Mark this user's notifications for this chat as read.
+                try {
+                    await Notification.update(
                         {
-                            chat_id,
-                            message_id: null,
-                            status: "READ",
-                            seenBy: me,
-                            seenAt,
+                            is_read: true,
+                        },
+                        {
+                            where: {
+                                chat_id,
+                                user_id: me,
+                                is_read: false,
+                            },
                         }
                     );
+
+                    emitNewNotification(io, me, {
+                        type: "NOTIFICATION_READ",
+                        chat_id,
+                    });
+                } catch (nErr) {
+                    console.warn(
+                        "Error marking notifications read on messageSeen:",
+                        nErr.message
+                    );
+                }
+
+                if (count > 0) {
+                    const seenPayload = {
+                        chat_id,
+                        message_id: null,
+                        status: "READ",
+                        seenBy: me,
+                        seenAt,
+                    };
+
+                    io.to(`chat:${chat_id}`).emit(
+                        "messageSeen",
+                        seenPayload
+                    );
+
+                    const allParticipants = await ChatParticipant.findAll({
+                        where: { chat_id },
+                        attributes: ["user_id"],
+                    });
+
+                    allParticipants.forEach((p) => {
+                        io.to(`user:${p.user_id}`).emit(
+                            "messageSeen",
+                            seenPayload
+                        );
+                    });
                 }
 
             } catch (err) {
                 console.error("messageSeen error:", err);
 
-                socket.emit("errorEvent",
-                    {
-                        error: err.message,
-                    }
-                );
+                socket.emit("errorEvent", {
+                    error: err.message,
+                });
             }
         });
 
@@ -822,6 +926,251 @@ function initSocket(httpServer) {
             }
         });
 
+        // Toggle Star Message
+        socket.on("toggleStarMessage", async ({ message_id }) => {
+            try {
+                if (!message_id) {
+                    return socket.emit("errorEvent", { error: "message_id is required" });
+                }
+
+                const message = await Message.findByPk(message_id);
+                if (!message) {
+                    return socket.emit("errorEvent", { error: "Message not found" });
+                }
+
+                const membership = await ChatParticipant.findOne({
+                    where: { chat_id: message.chat_id, user_id: me },
+                });
+
+                if (!membership) {
+                    return socket.emit("errorEvent", { error: "You are not a participant of this chat" });
+                }
+
+                const existing = await StarredMessage.findOne({
+                    where: { user_id: me, message_id },
+                });
+
+                let is_starred = false;
+                if (existing) {
+                    await existing.destroy();
+                    is_starred = false;
+                } else {
+                    await StarredMessage.create({
+                        user_id: me,
+                        message_id,
+                        chat_id: message.chat_id,
+                    });
+                    is_starred = true;
+                }
+
+                // Notify room so active clients update UI in real-time
+                io.to(`chat:${message.chat_id}`).emit("messageStarUpdated", {
+                    chat_id: message.chat_id,
+                    message_id,
+                    userId: me,
+                    is_starred,
+                });
+            } catch (err) {
+                socket.emit("errorEvent", { error: err.message });
+            }
+        });
+
+        // ============================================================
+        // LIVE LOCATION HANDLERS
+
+        // startLiveLocation → begin a live-location session
+        socket.on("startLiveLocation", async ({ chat_id, lat, lng, address, duration_seconds }) => {
+            try {
+                if (!chat_id || lat == null || lng == null) {
+                    return socket.emit("errorEvent", { error: "chat_id, lat, and lng are required" });
+                }
+
+                const membership = await ChatParticipant.findOne({
+                    where: { chat_id, user_id: me, is_left: false },
+                });
+                if (!membership) {
+                    return socket.emit("errorEvent", { error: "You are not a participant of this chat" });
+                }
+
+                const blocked = await isDirectChatBlocked(chat_id, me);
+                if (blocked) {
+                    return socket.emit("errorEvent", { error: "You cannot message this user" });
+                }
+
+                const durationSecs = Number(duration_seconds) || 3600;
+                const expiresAt = new Date(Date.now() + durationSecs * 1000);
+
+                // Create the initial location message
+                const contentPayload = JSON.stringify({
+                    type: "live_location",
+                    lat,
+                    lng,
+                    address: address || "",
+                    expires_at: expiresAt.toISOString(),
+                    duration: durationSecs,
+                });
+
+                const message = await Message.create({
+                    chat_id,
+                    sender_id: me,
+                    type: "TEXT",
+                    content: contentPayload,
+                    status: "SENT",
+                });
+
+                const fullMessage = await Message.findByPk(message.id, {
+                    include: [
+                        { model: User, as: "sender", attributes: ["phone_number", "display_name", "avatar_url"] },
+                        { model: MessageReaction, as: "reactions" },
+                    ],
+                });
+
+                // Broadcast the initial message
+                const allParticipants = await ChatParticipant.findAll({ where: { chat_id } });
+                const messagePayload = fullMessage || message;
+                io.to(`chat:${chat_id}`).emit("receiveMessage", messagePayload);
+                allParticipants.forEach((p) => {
+                    io.to(`user:${p.user_id}`).emit("receiveMessage", messagePayload);
+                });
+
+                // Mark as delivered if any other participant is online
+                const otherOnline = allParticipants.some(
+                    (p) => p.user_id !== me && onlineUsers.has(p.user_id) && onlineUsers.get(p.user_id).size > 0
+                );
+                if (otherOnline) {
+                    await message.update({ status: "DELIVERED" });
+                    const deliveredPayload = { chat_id, message_id: message.id, status: "DELIVERED" };
+                    io.to(`chat:${chat_id}`).emit("messageDelivered", deliveredPayload);
+                    allParticipants.forEach((p) => {
+                        io.to(`user:${p.user_id}`).emit("messageDelivered", deliveredPayload);
+                    });
+                }
+
+                // Register live location session
+                const sessionKey = `${chat_id}:${me}`;
+
+                // Clear any existing session for this user in this chat
+                if (liveLocationSessions.has(sessionKey)) {
+                    clearTimeout(liveLocationSessions.get(sessionKey).timer);
+                }
+
+                // Auto-expire after duration
+                const expiryTimer = setTimeout(() => {
+                    liveLocationSessions.delete(sessionKey);
+                    io.to(`chat:${chat_id}`).emit("liveLocationStopped", {
+                        chat_id,
+                        message_id: message.id,
+                        user_id: me,
+                    });
+                    allParticipants.forEach((p) => {
+                        io.to(`user:${p.user_id}`).emit("liveLocationStopped", {
+                            chat_id,
+                            message_id: message.id,
+                            user_id: me,
+                        });
+                    });
+                }, durationSecs * 1000);
+
+                liveLocationSessions.set(sessionKey, {
+                    chat_id,
+                    user_id: me,
+                    message_id: message.id,
+                    expires_at: expiresAt,
+                    timer: expiryTimer,
+                });
+
+                // Confirm to sender
+                socket.emit("liveLocationStarted", {
+                    message_id: message.id,
+                    chat_id,
+                    expires_at: expiresAt.toISOString(),
+                });
+
+            } catch (err) {
+                console.error("startLiveLocation error:", err);
+                socket.emit("errorEvent", { error: err.message });
+            }
+        });
+
+        // updateLiveLocation → push new coordinates
+        socket.on("updateLiveLocation", async ({ chat_id, message_id, lat, lng, address }) => {
+            try {
+                if (!chat_id || !message_id || lat == null || lng == null) {
+                    return socket.emit("errorEvent", { error: "chat_id, message_id, lat, and lng are required" });
+                }
+
+                const sessionKey = `${chat_id}:${me}`;
+                const session = liveLocationSessions.get(sessionKey);
+
+                // Only allow updates from session owner
+                if (!session || session.message_id !== message_id) {
+                    return; // Session expired or mismatch — silently ignore
+                }
+
+                // Update the message content with latest position
+                const message = await Message.findByPk(message_id);
+                if (!message) return;
+
+                const currentContent = (() => {
+                    try { return JSON.parse(message.content); } catch { return {}; }
+                })();
+
+                const updatedContent = JSON.stringify({
+                    ...currentContent,
+                    lat,
+                    lng,
+                    address: address || currentContent.address || "",
+                    last_updated: new Date().toISOString(),
+                });
+
+                await message.update({ content: updatedContent });
+
+                const payload = {
+                    chat_id,
+                    message_id,
+                    user_id: me,
+                    lat,
+                    lng,
+                    address: address || "",
+                    last_updated: new Date().toISOString(),
+                    expires_at: session.expires_at.toISOString(),
+                };
+
+                const allParticipants = await ChatParticipant.findAll({ where: { chat_id } });
+                io.to(`chat:${chat_id}`).emit("liveLocationUpdate", payload);
+                allParticipants.forEach((p) => {
+                    io.to(`user:${p.user_id}`).emit("liveLocationUpdate", payload);
+                });
+
+            } catch (err) {
+                console.error("updateLiveLocation error:", err);
+                socket.emit("errorEvent", { error: err.message });
+            }
+        });
+
+        // stopLiveLocation → manually stop a live location session
+        socket.on("stopLiveLocation", async ({ chat_id, message_id }) => {
+            try {
+                const sessionKey = `${chat_id}:${me}`;
+                const session = liveLocationSessions.get(sessionKey);
+
+                if (session) {
+                    clearTimeout(session.timer);
+                    liveLocationSessions.delete(sessionKey);
+
+                    const allParticipants = await ChatParticipant.findAll({ where: { chat_id } });
+                    const payload = { chat_id, message_id: session.message_id || message_id, user_id: me };
+                    io.to(`chat:${chat_id}`).emit("liveLocationStopped", payload);
+                    allParticipants.forEach((p) => {
+                        io.to(`user:${p.user_id}`).emit("liveLocationStopped", payload);
+                    });
+                }
+            } catch (err) {
+                console.error("stopLiveLocation error:", err);
+                socket.emit("errorEvent", { error: err.message });
+            }
+        });
+
         // disconnecting → fires while the socket is still in its rooms, so we can
         // clear any typing indicator left behind if the tab closes mid-type
         socket.on("disconnecting", () => {
@@ -829,6 +1178,19 @@ function initSocket(httpServer) {
                 if (room.startsWith("chat:")) {
                     const chat_id = room.split(":")[1];
                     socket.to(room).emit("stopTyping", { chat_id, userId: me });
+
+                    // Stop any live location session for this chat
+                    const sessionKey = `${chat_id}:${me}`;
+                    const session = liveLocationSessions.get(sessionKey);
+                    if (session) {
+                        clearTimeout(session.timer);
+                        liveLocationSessions.delete(sessionKey);
+                        socket.to(room).emit("liveLocationStopped", {
+                            chat_id,
+                            message_id: session.message_id,
+                            user_id: me,
+                        });
+                    }
                 }
             }
         });
@@ -840,6 +1202,9 @@ function initSocket(httpServer) {
         // active socket disconnects.
         socket.on("disconnect", async () => {
             try {
+                // Always clean up group call for this socket on disconnect
+                handleGroupCallDisconnect(io, socket, me);
+
                 const sockets = onlineUsers.get(me);
 
                 if (!sockets) {
@@ -858,10 +1223,6 @@ function initSocket(httpServer) {
                 // ====================================================
                 // 1:1 CALL CLEANUP
                 await handleCallDisconnect(io, me);
-
-                // ====================================================
-                // GROUP CALL CLEANUP
-                handleGroupCallDisconnect(io, socket, me);
 
                 // ====================================================
                 // WHITEBOARD CLEANUP

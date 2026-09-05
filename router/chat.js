@@ -2,12 +2,15 @@ const express = require("express");
 const router = express.Router();
 const { Op } = require("sequelize");
 
-const { Chat, ChatParticipant, User, Message } = require("../db/db");
+const { Chat, ChatParticipant, User, Message, MessageReaction, StarredMessage, Notification } = require("../db/db");
+
 const { body, param } = require("express-validator");
 
 const authN = require("../middleware/authN");
 const validate = require("../middleware/validate");
 const validators = require("../middleware/validators");
+const { getIO } = require("../socket");
+const { emitGroupUpdated, removeUserFromChatRoom, addUserToChatRoom } = require("../socket/groupEvents");
 
 
 router.use(authN);
@@ -16,6 +19,80 @@ router.use(authN);
 // Helper: get user's membership
 async function getMembership(chatId, userId) {
   return await ChatParticipant.findOne({ where: { chat_id: chatId, user_id: userId, }, });
+}
+
+async function getActiveMembership(chatId, userId) {
+  return await ChatParticipant.findOne({ where: { chat_id: chatId, user_id: userId, is_left: false, }, });
+}
+
+async function sendGroupNotification(chatId, targetUserId, bodyText) {
+  try {
+    const notif = await Notification.create({
+      user_id: targetUserId,
+      type: "NEW_MESSAGE",
+      chat_id: chatId,
+      body: bodyText,
+      is_read: false,
+    });
+    const { emitNewNotification } = require("../socket/notificationEvents");
+    const io = getIO();
+    if (io) {
+      emitNewNotification(io, targetUserId, notif.toJSON ? notif.toJSON() : notif);
+    }
+  } catch (err) {
+    console.error("Failed to send group notification:", err.message);
+  }
+}
+
+// Helper: create system message and broadcast via Socket.IO
+async function createSystemMessage(chatId, senderId, actionData) {
+  try {
+    if (actionData.actor && !actionData.actor_name) {
+      const actorUser = await User.findByPk(actionData.actor, { attributes: ["display_name"] });
+      if (actorUser && actorUser.display_name) actionData.actor_name = actorUser.display_name;
+    }
+    if (actionData.target && !actionData.target_name) {
+      const targetUser = await User.findByPk(actionData.target, { attributes: ["display_name"] });
+      if (targetUser && targetUser.display_name) actionData.target_name = targetUser.display_name;
+    }
+
+    const message = await Message.create({
+      chat_id: chatId,
+      sender_id: senderId,
+      type: "SYSTEM",
+      content: JSON.stringify(actionData),
+      status: "SENT",
+    });
+
+    const fullMessage = await Message.findByPk(message.id, {
+      include: [
+        {
+          model: User,
+          as: "sender",
+          attributes: { exclude: ["password"] },
+        },
+      ],
+    });
+
+    try {
+      const io = getIO();
+      if (io) {
+        const msgPayload = fullMessage ? fullMessage.toJSON() : message.toJSON();
+        io.to(`chat:${chatId}`).emit("newMessage", { message: msgPayload });
+        io.to(`chat:${chatId}`).emit("receiveMessage", msgPayload);
+
+        const allParticipants = await ChatParticipant.findAll({ where: { chat_id: chatId } });
+        allParticipants.forEach((p) => {
+          io.to(`user:${p.user_id}`).emit("receiveMessage", msgPayload);
+        });
+      }
+    } catch (socketErr) {
+      console.error("Socket emit system message error:", socketErr.message);
+    }
+    return fullMessage;
+  } catch (err) {
+    console.error("Failed to create system message:", err);
+  }
 }
 
 async function isGroupAdminOrSystemAdmin(chatId, user) {
@@ -138,6 +215,12 @@ router.post("/",
         ],
       });
 
+      await createSystemMessage(chat.id, creator, {
+        action: "CREATE_GROUP",
+        actor: creator,
+        group_name: chat_type === "GROUP" ? group_name : null,
+      });
+
       return res.status(201).json({ message: "Chat created", chat: fullChat, });
     } catch (error) {
       console.error(error);
@@ -197,9 +280,11 @@ router.get("/", async (req, res) => {
               "joined_at",
               "is_archived",
               "is_pinned",
+              "is_favourite",
               "pinned_until",
               "is_muted",
               "mute_until",
+              "last_read_message_id",
             ],
           },
           include: [
@@ -213,7 +298,46 @@ router.get("/", async (req, res) => {
       ],
     });
 
-    return res.status(200).json({ chats: user ? user.chats : [], });
+    const rawChats = user ? user.chats : [];
+    const chatsWithUnread = await Promise.all(
+      rawChats.map(async (c) => {
+        const plain = c.toJSON ? c.toJSON() : c;
+        const participant = plain.ChatParticipant || {};
+        const lastReadVal = participant.last_read_message_id;
+
+        let unread_count = 0;
+
+        if (lastReadVal === 0) {
+          // Manually marked as unread
+          const msgCount = await Message.count({ where: { chat_id: c.id } });
+          unread_count = msgCount > 0 ? msgCount : 1;
+        } else if (lastReadVal === null || lastReadVal === undefined) {
+          // New chat never read before
+          unread_count = await Message.count({
+            where: {
+              chat_id: c.id,
+              sender_id: { [Op.ne]: userId },
+            },
+          });
+        } else {
+          // Read up to lastReadVal
+          unread_count = await Message.count({
+            where: {
+              chat_id: c.id,
+              id: { [Op.gt]: Number(lastReadVal) },
+              sender_id: { [Op.ne]: userId },
+            },
+          });
+        }
+
+        plain.unread_count = unread_count;
+        plain.unreadCount = unread_count;
+        return plain;
+      })
+    );
+
+
+    return res.status(200).json({ chats: chatsWithUnread });
   } catch (error) {
     console.error(error);
     return res.status(500).json({ error: error.message, });
@@ -304,6 +428,76 @@ router.patch("/:id/unpin",
       return res.status(500).json({ error: error.message, });
     }
   });
+
+// FAVOURITE CHAT
+router.patch("/:id/favourite",
+  [
+    validators.idParam("id"),
+    validate,
+  ], async (req, res) => {
+    try {
+      const userId = req.user.phone_number;
+      const chatId = req.params.id;
+
+      const membership = await ChatParticipant.findOne({
+        where: { chat_id: chatId, user_id: userId },
+      });
+
+      if (!membership) {
+        return res.status(403).json({ error: "You are not a participant of this chat" });
+      }
+
+      await membership.update({
+        is_favourite: true,
+      });
+
+      return res.status(200).json({
+        message: "Chat added to favourites",
+        data: {
+          chat_id: chatId,
+          is_favourite: true,
+        },
+      });
+    } catch (error) {
+      console.error("Favourite chat error:", error);
+      return res.status(500).json({ error: error.message });
+    }
+  });
+
+// UNFAVOURITE CHAT
+router.patch("/:id/unfavourite",
+  [
+    validators.idParam("id"),
+    validate,
+  ], async (req, res) => {
+    try {
+      const userId = req.user.phone_number;
+      const chatId = req.params.id;
+
+      const membership = await ChatParticipant.findOne({
+        where: { chat_id: chatId, user_id: userId },
+      });
+
+      if (!membership) {
+        return res.status(403).json({ error: "You are not a participant of this chat" });
+      }
+
+      await membership.update({ is_favourite: false });
+
+      return res.status(200).json({
+        message: "Chat removed from favourites",
+        data: {
+          chat_id: chatId,
+          is_favourite: false,
+        },
+      });
+    } catch (error) {
+      console.error("Unfavourite chat error:", error);
+      return res.status(500).json({ error: error.message });
+    }
+  });
+
+
 
 // MUTE CHAT
 router.patch("/:id/mute",
@@ -508,6 +702,210 @@ router.get("/:id",
   });
 
 
+// PATCH /api/chats/:id/read
+// Monotonically advance last_read_message_id for current user in chat
+router.patch("/:id/read", validators.idParam("id"), validate, async (req, res) => {
+  try {
+    const userId = req.user.phone_number;
+    const chatId = req.params.id;
+    const { message_id } = req.body;
+
+    const participant = await ChatParticipant.findOne({
+      where: { chat_id: chatId, user_id: userId },
+    });
+
+    if (!participant) {
+      return res.status(403).json({ error: "You are not a participant of this chat" });
+    }
+
+    let targetMessageId = message_id ? Number(message_id) : null;
+
+    if (!targetMessageId) {
+      const latestMessage = await Message.findOne({
+        where: { chat_id: chatId },
+        order: [["id", "DESC"]],
+      });
+      targetMessageId = latestMessage ? Number(latestMessage.id) : 999999;
+    }
+
+    await participant.update({ last_read_message_id: targetMessageId });
+
+    try {
+      await Notification.update(
+        { is_read: true },
+        { where: { chat_id: chatId, user_id: userId, is_read: false } }
+      );
+      const { getIO } = require("../socket");
+      const { emitNewNotification } = require("../socket/notificationEvents");
+      const io = getIO();
+      emitNewNotification(io, userId, { type: "NOTIFICATION_READ", chat_id: chatId });
+    } catch (notifErr) {
+      console.warn("Failed to mark notifications as read for chat:", notifErr.message);
+    }
+
+    return res.status(200).json({
+      message: "Chat marked as read",
+      data: {
+        chat_id: chatId,
+        user_id: userId,
+        last_read_message_id: targetMessageId,
+      },
+    });
+  } catch (error) {
+    console.error("Mark as read error:", error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+
+
+// PATCH /api/chats/:id
+// Update GROUP metadata: group_name and/or group_icon
+router.patch(
+  "/:id",
+  [
+    validators.idParam("id"),
+
+    body("group_name")
+      .optional()
+      .trim()
+      .notEmpty()
+      .withMessage(
+        "group_name cannot be empty"
+      ),
+
+    body("group_icon")
+      .optional({
+        nullable: true,
+      })
+      .custom((value) => {
+        if (
+          value === null ||
+          value === ""
+        ) {
+          return true;
+        }
+
+        if (
+          typeof value !==
+          "string"
+        ) {
+          throw new Error(
+            "group_icon must be a string or null"
+          );
+        }
+
+        return true;
+      }),
+
+    validate,
+  ],
+
+  async (req, res) => {
+    try {
+      const chatId = req.params.id;
+      const requesterPhone = req.user.phone_number;
+      const requesterSystemRole = req.user.system_role;
+
+      const {
+        group_name,
+        group_icon,
+      } = req.body;
+
+      if (
+        group_name === undefined &&
+        group_icon === undefined
+      ) {
+        return res.status(400).json({
+          message: "Provide group_name or group_icon",
+          error: "Provide group_name or group_icon",
+        });
+      }
+
+      const chat = await Chat.findByPk(chatId);
+
+      if (!chat) {
+        return res.status(404).json({
+          message: "Chat not found",
+          error: "Chat not found",
+        });
+      }
+
+      if (chat.chat_type !== "GROUP") {
+        return res.status(400).json({
+          message: "Only group chats can be updated",
+          error: "Only group chats can be updated",
+        });
+      }
+
+      const requesterParticipant = await ChatParticipant.findOne({
+        where: {
+          chat_id: chatId,
+          user_id: requesterPhone,
+        },
+      });
+
+      const isSystemAdmin = requesterSystemRole === "SYSTEM_ADMIN";
+      const isGroupAdmin = requesterParticipant?.role === "GROUP_ADMIN";
+
+      if (!isSystemAdmin && !isGroupAdmin) {
+        return res.status(403).json({
+          message: "Only group admins can update group details",
+          error: "Only group admins can update group details",
+        });
+      }
+
+      if (group_name !== undefined && group_name.trim() !== chat.group_name) {
+        chat.group_name = group_name.trim();
+        await createSystemMessage(chatId, requesterPhone, {
+          action: "CHANGE_GROUP_NAME",
+          actor: requesterPhone,
+          group_name: chat.group_name,
+        });
+      }
+
+      if (group_icon !== undefined) {
+        chat.group_icon = group_icon === "" ? null : group_icon;
+      }
+
+      await chat.save();
+
+      const updatedChat = await Chat.findByPk(chatId, {
+        include: [
+          {
+            model: User,
+            as: "participants",
+            attributes: { exclude: ["password"] },
+          },
+        ],
+      });
+
+      try {
+        const io = getIO();
+        emitGroupUpdated(io, chatId, {
+          reason: "GROUP_METADATA_UPDATED",
+          chat: updatedChat,
+        });
+      } catch (socketError) {
+        console.error("Group update broadcast failed:", socketError);
+      }
+
+      return res.status(200).json({
+        message: "Group updated",
+        chat: updatedChat,
+      });
+
+    } catch (error) {
+      console.error("Update group error:", error);
+      return res.status(500).json({
+        message: "Unable to update group",
+        error: error.message || "Unable to update group",
+      });
+    }
+  }
+);
+
+
 // ============================================================
 // GROUP PERMISSION:
 // Allow / disallow GROUP_MEMBER to add participants
@@ -548,6 +946,21 @@ router.patch("/:id/permissions/add-participants",
 
       chat.members_can_add_participants = enabled;
       await chat.save();
+
+      await createSystemMessage(chatId, req.user.phone_number, {
+        action: "CHANGE_PERMISSION",
+        actor: req.user.phone_number,
+        enabled,
+      });
+
+      try {
+        const io = getIO();
+        emitGroupUpdated(io, chatId, {
+          reason: "GROUP_PERMISSION_UPDATED",
+        });
+      } catch (socketError) {
+        console.error("Group update broadcast failed:", socketError);
+      }
 
       return res.status(200).json({
         message: enabled
@@ -613,16 +1026,55 @@ router.post("/:id/participants",
         return res.status(404).json({ error: "User not found", });
       }
 
-      const [participant, created] = await ChatParticipant.findOrCreate({
+      let existingParticipant = await ChatParticipant.findOne({
         where: {
           chat_id: chatId,
           user_id,
         },
-        defaults: { role: "GROUP_MEMBER", },
       });
 
-      if (!created) {
+      let participant;
+      if (existingParticipant && !existingParticipant.is_left) {
         return res.status(409).json({ error: "User already in chat", });
+      }
+
+      if (existingParticipant && existingParticipant.is_left) {
+        existingParticipant.is_left = false;
+        existingParticipant.left_at = null;
+        existingParticipant.role = "GROUP_MEMBER";
+        existingParticipant.joined_at = new Date();
+        await existingParticipant.save();
+        participant = existingParticipant;
+      } else {
+        participant = await ChatParticipant.create({
+          chat_id: chatId,
+          user_id,
+          role: "GROUP_MEMBER",
+          is_left: false,
+          left_at: null,
+        });
+      }
+
+      await createSystemMessage(chatId, req.user.phone_number, {
+        action: "ADD_PARTICIPANT",
+        actor: req.user.phone_number,
+        target: user_id,
+      });
+
+      await sendGroupNotification(
+        chatId,
+        user_id,
+        `You were added to group "${chat.group_name || "Group"}"`
+      );
+
+      try {
+        const io = getIO();
+        await addUserToChatRoom(io, chatId, user_id);
+        emitGroupUpdated(io, chatId, {
+          reason: "PARTICIPANT_ADDED",
+        });
+      } catch (socketError) {
+        console.error("Group update broadcast failed:", socketError);
       }
 
       return res.status(201).json({ message: "Participant added", participant, });
@@ -660,8 +1112,8 @@ router.delete("/:id/participants/:userId",
 
       const targetMembership = await getMembership(chatId, targetUser);
 
-      if (!targetMembership) {
-        return res.status(404).json({ error: "Participant not found", });
+      if (!targetMembership || targetMembership.is_left) {
+        return res.status(404).json({ error: "Participant not found or already left", });
       }
 
       const requesterMembership = await getMembership(
@@ -682,12 +1134,14 @@ router.delete("/:id/participants/:userId",
           where: {
             chat_id: chatId,
             role: "GROUP_ADMIN",
+            is_left: false,
           },
         });
 
         const participantCount = await ChatParticipant.count({
           where: {
             chat_id: chatId,
+            is_left: false,
           },
         });
 
@@ -696,13 +1150,47 @@ router.delete("/:id/participants/:userId",
         }
       }
 
-      await ChatParticipant.destroy({
-        where: { chat_id: chatId, user_id: targetUser, },
-      });
+      if (isSelf) {
+        await createSystemMessage(chatId, requester, {
+          action: "LEAVE_GROUP",
+          actor: requester,
+        });
+        await sendGroupNotification(
+          chatId,
+          targetUser,
+          `You left group "${chat.group_name || "Group"}"`
+        );
+      } else {
+        await createSystemMessage(chatId, requester, {
+          action: "REMOVE_PARTICIPANT",
+          actor: requester,
+          target: targetUser,
+        });
+        await sendGroupNotification(
+          chatId,
+          targetUser,
+          `You were removed from group "${chat.group_name || "Group"}"`
+        );
+      }
 
-      // Check remaining participants
+      targetMembership.is_left = true;
+      targetMembership.left_at = new Date();
+      targetMembership.role = null;
+      await targetMembership.save();
+
+      // Check remaining active participants
       const remainingParticipants =
-        await ChatParticipant.count({ where: { chat_id: chatId, }, });
+        await ChatParticipant.count({ where: { chat_id: chatId, is_left: false, }, });
+
+      try {
+        const io = getIO();
+        await removeUserFromChatRoom(io, chatId, targetUser);
+        emitGroupUpdated(io, chatId, {
+          reason: "PARTICIPANT_REMOVED",
+        });
+      } catch (socketError) {
+        console.error("Group update broadcast failed:", socketError);
+      }
 
       // If nobody remains, delete the chat.
       if (remainingParticipants === 0) {
@@ -741,7 +1229,7 @@ router.post("/:id/leave",
 
       const membership = await getMembership(chatId, userId);
 
-      if (!membership) {
+      if (!membership || membership.is_left) {
         return res.status(404).json({ error: "You are not a participant of this group", });
       }
 
@@ -750,12 +1238,14 @@ router.post("/:id/leave",
           where: {
             chat_id: chatId,
             role: "GROUP_ADMIN",
+            is_left: false,
           },
         });
 
         const memberCount = await ChatParticipant.count({
           where: {
             chat_id: chatId,
+            is_left: false,
           },
         });
 
@@ -764,15 +1254,37 @@ router.post("/:id/leave",
         }
       }
 
-      // Remove current user
-      await ChatParticipant.destroy({
-        where: { chat_id: chatId, user_id: userId, },
+      await createSystemMessage(chatId, userId, {
+        action: "LEAVE_GROUP",
+        actor: userId,
       });
 
-      // Check whether anyone remains
+      await sendGroupNotification(
+        chatId,
+        userId,
+        `You left group "${chat.group_name || "Group"}"`
+      );
+
+      // Mark user as left
+      membership.is_left = true;
+      membership.left_at = new Date();
+      membership.role = null;
+      await membership.save();
+
+      // Check whether anyone remains active
       const remainingCount = await ChatParticipant.count({
-        where: { chat_id: chatId, },
+        where: { chat_id: chatId, is_left: false, },
       });
+
+      try {
+        const io = getIO();
+        await removeUserFromChatRoom(io, chatId, userId);
+        emitGroupUpdated(io, chatId, {
+          reason: "PARTICIPANT_LEFT",
+        });
+      } catch (socketError) {
+        console.error("Group update broadcast failed:", socketError);
+      }
 
       // Delete empty group
       if (remainingCount === 0) {
@@ -838,12 +1350,14 @@ router.patch("/:id/participants/:userId/role",
       }
 
       const targetMembership = await ChatParticipant.findOne({
-        where: { chat_id: chatId, user_id: targetUser, },
+        where: { chat_id: chatId, user_id: targetUser, is_left: false, },
       });
 
       if (!targetMembership) {
         return res.status(404).json({ error: "Participant not found", });
       }
+
+      const chat = await Chat.findByPk(chatId);
 
       if (
         targetMembership.role === "GROUP_ADMIN" && role === "GROUP_MEMBER" && !isSystemAdmin
@@ -852,6 +1366,7 @@ router.patch("/:id/participants/:userId/role",
           where: {
             chat_id: chatId,
             role: "GROUP_ADMIN",
+            is_left: false,
           },
         });
 
@@ -862,6 +1377,39 @@ router.patch("/:id/participants/:userId/role",
 
       targetMembership.role = role;
       await targetMembership.save();
+
+      if (role === "GROUP_ADMIN") {
+        await createSystemMessage(chatId, req.user.phone_number, {
+          action: "MAKE_ADMIN",
+          actor: req.user.phone_number,
+          target: targetUser,
+        });
+        await sendGroupNotification(
+          chatId,
+          targetUser,
+          `You are now an admin of group "${chat?.group_name || "Group"}"`
+        );
+      } else if (role === "GROUP_MEMBER") {
+        await createSystemMessage(chatId, req.user.phone_number, {
+          action: "DEMOTE_ADMIN",
+          actor: req.user.phone_number,
+          target: targetUser,
+        });
+        await sendGroupNotification(
+          chatId,
+          targetUser,
+          `You are no longer an admin of group "${chat?.group_name || "Group"}"`
+        );
+      }
+
+      try {
+        const io = getIO();
+        emitGroupUpdated(io, chatId, {
+          reason: "PARTICIPANT_ROLE_UPDATED",
+        });
+      } catch (socketError) {
+        console.error("Group update broadcast failed:", socketError);
+      }
 
       return res.status(200).json({ message: "Role updated", participant: targetMembership, });
     } catch (error) {
@@ -933,8 +1481,34 @@ router.post("/:chatId/messages/:messageId/pin",
         return res.status(400).json({ error: "Cannot pin a deleted message" });
       }
 
+      const isPinner = message.pinned_by === userId;
+      const isSystemAdmin = req.user.system_role === "SYSTEM_ADMIN";
+
       if (message.is_pinned) {
-        return res.status(409).json({ error: "This message is already pinned" });
+        if (!isPinner && !isSystemAdmin) {
+          return res.status(403).json({ error: "Only the user who pinned this message can modify its duration" });
+        }
+
+        // Update pin duration for pinner
+        message.pinned_until = new Date(Date.now() + MESSAGE_PIN_DURATIONS[duration]);
+        await message.save();
+
+        try {
+          const io = getIO();
+          if (io) {
+            io.to(`chat:${chatId}`).emit("messagePinned", {
+              chatId: Number(chatId),
+              messageId: Number(messageId),
+              pinned_by: userId,
+              duration,
+              message: message.toJSON(),
+            });
+          }
+        } catch (socketError) {
+          console.error("Socket emit messagePinned error:", socketError);
+        }
+
+        return res.status(200).json({ message: `Pin duration updated to ${duration}`, data: message });
       }
 
       message.is_pinned = true;
@@ -942,6 +1516,21 @@ router.post("/:chatId/messages/:messageId/pin",
       message.pinned_at = new Date();
       message.pinned_until = new Date(Date.now() + MESSAGE_PIN_DURATIONS[duration]);
       await message.save();
+
+      try {
+        const io = getIO();
+        if (io) {
+          io.to(`chat:${chatId}`).emit("messagePinned", {
+            chatId: Number(chatId),
+            messageId: Number(messageId),
+            pinned_by: userId,
+            duration,
+            message: message.toJSON(),
+          });
+        }
+      } catch (socketError) {
+        console.error("Socket emit messagePinned error:", socketError);
+      }
 
       return res.status(200).json({ message: `Message pinned for ${duration}`, data: message });
     } catch (error) {
@@ -961,22 +1550,24 @@ router.get("/:chatId/pinned-messages", [
     const { chatId } = req.params;
     const userId = req.user.phone_number;
 
-    const membership = await ChatParticipant.findOne({ where: { chat_id: chatId, user_id: userId } });
-    const isSystemAdmin = req.user.system_role === "SYSTEM_ADMIN";
+    const chat = await Chat.findByPk(chatId);
+    if (!chat) return res.status(404).json({ error: "Chat not found" });
 
-    if (!membership && !isSystemAdmin) {
-      return res.status(403).json({ error: "You are not a participant of this chat", });
+    const membership = await ChatParticipant.findOne({
+      where: { chat_id: chatId, user_id: userId },
+    });
+    if (!membership && req.user.system_role !== "SYSTEM_ADMIN") {
+      return res.status(403).json({ error: "Access denied" });
     }
 
     await expireStaleMessagePins(chatId);
 
-    const pinned = await Message.findAll({
+    const pinnedMessages = await Message.findAll({
       where: { chat_id: chatId, is_pinned: true },
-      include: [{ model: User, as: "sender", attributes: ["phone_number", "display_name", "avatar_url"] }],
       order: [["pinned_at", "DESC"]],
     });
 
-    return res.status(200).json(pinned);
+    return res.status(200).json({ data: pinnedMessages });
   } catch (error) {
     return res.status(500).json({ error: error.message });
   }
@@ -1017,14 +1608,143 @@ router.delete("/:chatId/messages/:messageId/pin",
         return res.status(400).json({ error: "This message isn't pinned" });
       }
 
+      const isPinner = message.pinned_by === userId;
+      const isSystemAdmin = req.user.system_role === "SYSTEM_ADMIN";
+      const isGroupAdmin = allowed && chat.chat_type === "GROUP";
+
+      if (!isPinner && !isSystemAdmin && !isGroupAdmin) {
+        return res.status(403).json({ error: "Only the user who pinned this message can unpin it" });
+      }
+
       message.is_pinned = false;
       message.pinned_by = null;
       message.pinned_at = null;
       message.pinned_until = null;
       await message.save();
 
+      try {
+        const io = getIO();
+        if (io) {
+          io.to(`chat:${chatId}`).emit("messageUnpinned", {
+            chatId: Number(chatId),
+            messageId: Number(messageId),
+          });
+        }
+      } catch (socketError) {
+        console.error("Socket emit messageUnpinned error:", socketError);
+      }
+
       return res.status(200).json({ message: "Message unpinned" });
     } catch (error) {
+      return res.status(500).json({ error: error.message });
+    }
+  });
+
+// PATCH /api/chats/:id/unread → Mark chat as unread
+router.patch("/:id/unread",
+  [
+    validators.idParam("id"),
+    validate,
+  ], async (req, res) => {
+    try {
+      const userId = req.user.phone_number;
+      const chatId = req.params.id;
+
+      const participant = await ChatParticipant.findOne({
+        where: { chat_id: chatId, user_id: userId },
+      });
+
+      if (!participant) {
+        return res.status(403).json({ error: "You are not a participant of this chat" });
+      }
+
+      await participant.update({ last_read_message_id: 0 });
+
+      return res.status(200).json({
+        message: "Chat marked as unread",
+        data: {
+          chat_id: chatId,
+          user_id: userId,
+          last_read_message_id: 0,
+        },
+      });
+    } catch (error) {
+      console.error("Mark as unread error:", error);
+      return res.status(500).json({ error: error.message });
+    }
+  });
+
+// DELETE /api/chats/:id/clear → Clear all messages in chat
+router.delete("/:id/clear",
+  [
+    validators.idParam("id"),
+    validate,
+  ], async (req, res) => {
+    try {
+      const chatId = req.params.id;
+      const userId = req.user.phone_number;
+
+      const membership = await ChatParticipant.findOne({
+        where: { chat_id: chatId, user_id: userId },
+      });
+
+      if (!membership) {
+        return res.status(403).json({ error: "You are not a participant of this chat" });
+      }
+
+      const messages = await Message.findAll({ where: { chat_id: chatId }, attributes: ["id"] });
+      const messageIds = messages.map((m) => m.id);
+
+      if (messageIds.length > 0) {
+        await MessageReaction.destroy({ where: { message_id: { [Op.in]: messageIds } } });
+        await StarredMessage.destroy({ where: { message_id: { [Op.in]: messageIds } } });
+        await Message.update({ reply_to_id: null }, { where: { chat_id: chatId } });
+        await Message.destroy({ where: { chat_id: chatId } });
+      }
+
+      return res.status(200).json({ message: "Chat messages cleared successfully" });
+    } catch (error) {
+      console.error("Clear chat error:", error);
+      return res.status(500).json({ error: error.message });
+    }
+  });
+
+// DELETE /api/chats/:id → Remove user from chat or delete chat
+router.delete("/:id",
+  [
+    validators.idParam("id"),
+    validate,
+  ], async (req, res) => {
+    try {
+      const chatId = req.params.id;
+      const userId = req.user.phone_number;
+
+      const membership = await ChatParticipant.findOne({
+        where: { chat_id: chatId, user_id: userId },
+      });
+
+      if (!membership) {
+        return res.status(403).json({ error: "You are not a participant of this chat" });
+      }
+
+      await ChatParticipant.destroy({ where: { chat_id: chatId, user_id: userId } });
+
+      const remaining = await ChatParticipant.count({ where: { chat_id: chatId } });
+      if (remaining === 0) {
+        const messages = await Message.findAll({ where: { chat_id: chatId }, attributes: ["id"] });
+        const messageIds = messages.map((m) => m.id);
+        if (messageIds.length > 0) {
+          await MessageReaction.destroy({ where: { message_id: { [Op.in]: messageIds } } });
+          await StarredMessage.destroy({ where: { message_id: { [Op.in]: messageIds } } });
+          await Message.update({ reply_to_id: null }, { where: { chat_id: chatId } });
+          await Message.destroy({ where: { chat_id: chatId } });
+        }
+        await Chat.destroy({ where: { id: chatId } });
+      }
+
+      return res.status(200).json({ message: "Chat deleted successfully" });
+    } catch (error) {
+      console.error("Delete chat error:", error);
       return res.status(500).json({ error: error.message });
     }
   });

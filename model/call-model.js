@@ -3,7 +3,6 @@ module.exports = (sequelize, DataTypes) => {
         "Call",
         {
             id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true, },
-
             caller_id: { type: DataTypes.STRING, allowNull: false, },
             receiver_id: { type: DataTypes.STRING, allowNull: false, },
             chat_id: { type: DataTypes.INTEGER, allowNull: true, },

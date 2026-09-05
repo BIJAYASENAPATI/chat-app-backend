@@ -3,12 +3,13 @@ const router = express.Router();
 
 const { PassThrough } = require("stream");
 const path = require("path");
-const { Chat, Message, MessageReaction, User, ChatParticipant, Notification, BlockedUser, Sequelize, } = require("../db/db");
+const { Chat, Message, MessageReaction, StarredMessage, User, ChatParticipant, Notification, BlockedUser, Sequelize, } = require("../db/db");
 const { Op } = Sequelize;
 
 const authN = require("../middleware/authN");
 const uploadMedia = require("../middleware/uploadMedia");
 const cloudinary = require("../config/cloudinary");
+const { getIO } = require("../socket");
 
 const { body, query, param } = require("express-validator");
 const validate = require("../middleware/validate");
@@ -19,10 +20,19 @@ const validators = require("../middleware/validators");
 router.use(authN);
 
 
-// Helper: check whether user belongs to chat
+// Helper: check whether user belongs to chat (active or former)
 async function isParticipant(chatId, userId) {
   const membership = await ChatParticipant.findOne({
     where: { chat_id: chatId, user_id: userId, },
+  });
+
+  return membership;
+}
+
+// Helper: check whether user is active in chat (has not left)
+async function isActiveParticipant(chatId, userId) {
+  const membership = await ChatParticipant.findOne({
+    where: { chat_id: chatId, user_id: userId, is_left: false, },
   });
 
   return !!membership;
@@ -102,16 +112,7 @@ async function createOfflineNotifications({
 
   const now = new Date();
 
-  // Only offline users
-  const offlineParticipants = otherParticipants.filter(
-    (participant) => participant.User && participant.User.is_online === false
-  );
-
-  if (offlineParticipants.length === 0) {
-    return;
-  }
-
-  const notifyList = offlineParticipants.filter((participant) => {
+  const notifyList = otherParticipants.filter((participant) => {
     const isMentioned = Array.isArray(mentions) && mentions.includes(participant.user_id);
 
     const isMuted = participant.is_muted === true &&
@@ -136,7 +137,7 @@ async function createOfflineNotifications({
     return;
   }
 
-  await Notification.bulkCreate(
+  const createdNotifs = await Notification.bulkCreate(
     notifyList.map((participant) => {
       const isMentioned = Array.isArray(mentions) && mentions.includes(participant.user_id);
 
@@ -153,8 +154,23 @@ async function createOfflineNotifications({
         is_read: false,
         is_mention: isMentioned,
       };
-    })
+    }),
+    { returning: true }
   );
+
+  try {
+    const { getIO } = require("../socket");
+    const { emitNewNotification } = require("../socket/notificationEvents");
+    const io = getIO();
+    if (Array.isArray(createdNotifs)) {
+      createdNotifs.forEach((notif) => {
+        const data = notif.toJSON ? notif.toJSON() : notif;
+        emitNewNotification(io, data.user_id, data);
+      });
+    }
+  } catch (err) {
+    console.error("Failed to emit newNotification for REST message:", err.message);
+  }
 }
 
 
@@ -272,19 +288,20 @@ router.post("/upload", uploadMedia.single("file"), async (req, res) => {
       return res.status(400).json({ error: "No file provided", });
     }
 
-    const { chat_id, reply_to_id, mentions, } = req.body;
+    const { chat_id, reply_to_id, mentions, caption, content: reqContent } = req.body;
+    const captionText = (caption || reqContent || "").trim();
 
     if (!chat_id) {
       return res.status(400).json({ error: "chat_id is required", });
     }
 
     // Check sender membership
-    const allowed = await isParticipant(
+    const allowed = await isActiveParticipant(
       chat_id, req.user.phone_number
     );
 
     if (!allowed) {
-      return res.status(403).json({ error: "You are not a participant of this chat", });
+      return res.status(403).json({ error: "You can't send messages to this group because you're no longer a participant.", });
     }
 
     // Validate mentions
@@ -321,12 +338,18 @@ router.post("/upload", uploadMedia.single("file"), async (req, res) => {
     // Upload file to Cloudinary
     const result = await uploadBufferToCloudinary(req.file.buffer, "chat-app/messages", req.file.mimetype);
 
+    const finalContent = JSON.stringify({
+      url: result.secure_url,
+      caption: captionText || null,
+      filename: req.file.originalname || null,
+    });
+
     // Create message
     const message = await Message.create({
       chat_id,
       sender_id: req.user.phone_number,
       type,
-      content: result.secure_url,
+      content: finalContent,
       status: "SENT",
       reply_to_id: reply_to_id || null,
       mentions: validMentions,
@@ -341,6 +364,40 @@ router.post("/upload", uploadMedia.single("file"), async (req, res) => {
       senderName: req.user.display_name || req.user.phone_number,
       mentions: validMentions,
     });
+
+    // Broadcast receiveMessage via Socket.IO
+    try {
+      const io = getIO();
+      const fullMessage = await Message.findByPk(message.id, {
+        include: [
+          {
+            model: User,
+            as: "sender",
+            attributes: ["phone_number", "display_name", "avatar_url"],
+          },
+          {
+            model: Message,
+            as: "repliedMessage",
+            include: [
+              {
+                model: User,
+                as: "sender",
+                attributes: ["phone_number", "display_name", "avatar_url"],
+              },
+            ],
+          },
+        ],
+      });
+
+      const allParticipants = await ChatParticipant.findAll({ where: { chat_id } });
+      const msgPayload = fullMessage ? fullMessage.toJSON() : message.toJSON();
+      io.to(`chat:${chat_id}`).emit("receiveMessage", msgPayload);
+      allParticipants.forEach((p) => {
+        io.to(`user:${p.user_id}`).emit("receiveMessage", msgPayload);
+      });
+    } catch (socketErr) {
+      console.error("Failed to broadcast receiveMessage for uploaded media:", socketErr.message);
+    }
 
     return res.status(201).json({ message: "File uploaded and sent", data: message, });
 
@@ -383,12 +440,12 @@ router.post("/",
       const { chat_id, type, content, reply_to_id, mentions, } = req.body;
 
       // Check sender membership
-      const allowed = await isParticipant(
+      const allowed = await isActiveParticipant(
         chat_id, req.user.phone_number
       );
 
       if (!allowed) {
-        return res.status(403).json({ error: "You are not a participant of this chat", });
+        return res.status(403).json({ error: "You can't send messages to this group because you're no longer a participant.", });
       }
 
       // Validate mentions
@@ -444,6 +501,41 @@ router.post("/",
         mentions: validMentions,
       });
 
+      // Broadcast receiveMessage via Socket.IO
+      try {
+        const io = getIO();
+        const fullMessage = await Message.findByPk(message.id, {
+          include: [
+            {
+              model: User,
+              as: "sender",
+              attributes: ["phone_number", "display_name", "avatar_url"],
+            },
+            {
+              model: Message,
+              as: "repliedMessage",
+              include: [
+                {
+                  model: User,
+                  as: "sender",
+                  attributes: ["phone_number", "display_name", "avatar_url"],
+                },
+              ],
+            },
+          ],
+        });
+
+        const activeParticipants = await ChatParticipant.findAll({ where: { chat_id, is_left: false } });
+        const msgPayload = fullMessage ? fullMessage.toJSON() : message.toJSON();
+
+        io.to(`chat:${chat_id}`).emit("receiveMessage", msgPayload);
+        activeParticipants.forEach((p) => {
+          io.to(`user:${p.user_id}`).emit("receiveMessage", msgPayload);
+        });
+      } catch (socketErr) {
+        console.error("Failed to broadcast receiveMessage for REST message:", socketErr.message);
+      }
+
       return res.status(201).json({ message: "Message sent", data: message, });
 
     } catch (error) {
@@ -466,10 +558,10 @@ router.get("/",
       .optional()
       .isInt({
         min: 1,
-        max: 100,
+        max: 500,
       })
       .withMessage(
-        "limit must be between 1 and 100"
+        "limit must be between 1 and 500"
       ),
 
     query("offset")
@@ -484,17 +576,33 @@ router.get("/",
     try {
       const { chat_id } = req.query;
 
-      const allowed = await isParticipant(chat_id, req.user.phone_number);
+      const membership = await isParticipant(chat_id, req.user.phone_number);
 
-      if (!allowed) {
+      if (!membership) {
         return res.status(403).json({ error: "You are not a participant of this chat", });
       }
 
-      const limit = Math.min(parseInt(req.query.limit) || 50, 100);
+      const limit = Math.min(parseInt(req.query.limit) || 50, 500);
       const offset = parseInt(req.query.offset) || 0;
 
+      let whereClause = { chat_id };
+      if (membership.is_left && membership.left_at) {
+        whereClause.created_at = { [Sequelize.Op.lte]: membership.left_at };
+      }
+
+      let userStarredEntries = [];
+      try {
+        userStarredEntries = await StarredMessage.findAll({
+          where: { user_id: req.user.phone_number, chat_id },
+          attributes: ["message_id"],
+        });
+      } catch (err) {
+        console.warn("StarredMessage query warning:", err.message);
+      }
+      const starredMsgIds = new Set(userStarredEntries.map((s) => s.message_id));
+
       const messages = await Message.findAll({
-        where: { chat_id, },
+        where: whereClause,
 
         include: [
           {
@@ -518,7 +626,55 @@ router.get("/",
         limit, offset,
       });
 
-      res.status(200).json(messages.map(maskDeleted));
+      // Collect unique system user phone numbers to enrich system messages
+      const systemPhoneNumbers = new Set();
+      messages.forEach((m) => {
+        if (m.type === "SYSTEM" && typeof m.content === "string") {
+          try {
+            const data = JSON.parse(m.content);
+            if (data.actor) systemPhoneNumbers.add(data.actor);
+            if (data.target) systemPhoneNumbers.add(data.target);
+          } catch (e) {}
+        }
+      });
+
+      let userNameMap = {};
+      if (systemPhoneNumbers.size > 0) {
+        const users = await User.findAll({
+          where: { phone_number: Array.from(systemPhoneNumbers) },
+          attributes: ["phone_number", "display_name"],
+        });
+        users.forEach((u) => {
+          userNameMap[u.phone_number] = u.display_name || u.phone_number;
+        });
+      }
+
+      const formatted = messages.map((m) => {
+        const plain = maskDeleted(m);
+        plain.is_starred = starredMsgIds.has(m.id);
+
+        if (plain.type === "SYSTEM" && typeof plain.content === "string") {
+          try {
+            const data = JSON.parse(plain.content);
+            let updated = false;
+            if (data.actor && !data.actor_name && userNameMap[data.actor]) {
+              data.actor_name = userNameMap[data.actor];
+              updated = true;
+            }
+            if (data.target && !data.target_name && userNameMap[data.target]) {
+              data.target_name = userNameMap[data.target];
+              updated = true;
+            }
+            if (updated) {
+              plain.content = JSON.stringify(data);
+            }
+          } catch (e) {}
+        }
+
+        return plain;
+      });
+
+      res.status(200).json(formatted);
 
     } catch (error) {
       res.status(500).json({ error: error.message, });
@@ -775,5 +931,103 @@ async function validateMentions(chatId, mentions) {
 
   return uniqueMentions;
 }
+
+// POST /api/messages/:id/star
+// Toggle star message status for current user
+router.post("/:id/star", validators.idParam("id"), validate, async (req, res) => {
+  try {
+    const messageId = parseInt(req.params.id);
+    const userId = req.user.phone_number;
+
+    const message = await Message.findByPk(messageId);
+    if (!message) {
+      return res.status(404).json({ error: "Message not found" });
+    }
+
+    const allowed = await isParticipant(message.chat_id, userId);
+    if (!allowed) {
+      return res.status(403).json({ error: "You are not a participant of this chat" });
+    }
+
+    const existing = await StarredMessage.findOne({
+      where: { user_id: userId, message_id: messageId },
+    });
+
+    let is_starred = false;
+    if (existing) {
+      await existing.destroy();
+      is_starred = false;
+    } else {
+      await StarredMessage.create({
+        user_id: userId,
+        message_id: messageId,
+        chat_id: message.chat_id,
+      });
+      is_starred = true;
+    }
+
+    try {
+      const io = getIO();
+      io.to(`chat:${message.chat_id}`).emit("messageStarUpdated", {
+        chat_id: message.chat_id,
+        message_id: messageId,
+        userId,
+        is_starred,
+      });
+    } catch (e) {
+      // socket broadcast error ignored
+    }
+
+    return res.status(200).json({
+      message: is_starred ? "Message starred" : "Message unstarred",
+      data: { message_id: messageId, chat_id: message.chat_id, is_starred },
+    });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// GET /api/messages/starred/all
+// Fetch all starred messages for the current user
+router.get("/starred/all", async (req, res) => {
+  try {
+    const userId = req.user.phone_number;
+    const starredEntries = await StarredMessage.findAll({
+      where: { user_id: userId },
+      include: [
+        {
+          model: Message,
+          as: "message",
+          include: [
+            {
+              model: User,
+              as: "sender",
+              attributes: ["phone_number", "display_name", "avatar_url"],
+            },
+          ],
+        },
+        {
+          model: Chat,
+          as: "chat",
+        },
+      ],
+      order: [["created_at", "DESC"]],
+    });
+
+    const formatted = starredEntries.map((entry) => {
+      const plainMsg = entry.message ? (entry.message.toJSON ? entry.message.toJSON() : entry.message) : {};
+      return {
+        ...plainMsg,
+        is_starred: true,
+        starred_at: entry.created_at,
+        chat: entry.chat,
+      };
+    });
+
+    return res.status(200).json(formatted);
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
 
 module.exports = router;  

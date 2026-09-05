@@ -1,7 +1,8 @@
 const crypto = require("crypto");
-
 const { relayToUser, markBusy, clearBusy, isBusy } = require("../utils/call-helper");
-const { User, Chat, Call, Notification, } = require("../db/db");
+
+const { User, Chat, Call, Notification, Message, BlockedUser, Sequelize } = require("../db/db");
+const { Op } = Sequelize;
 
 
 // ============================================================
@@ -13,7 +14,9 @@ const activeCalls = new Map();
 const userActiveCall = new Map();
 // phone_number -> callId
 
-const RING_TIMEOUT_MS = 45 * 1000;
+const RING_TIMEOUT_MS = 40 * 1000;
+const RECONNECT_GRACE_PERIOD_MS = 8000; // 8 seconds grace period for tab refresh
+const reconnectTimers = new Map(); // phone_number -> timeout
 
 // ============================================================
 // HELPERS
@@ -42,6 +45,16 @@ function cleanupCall(callId) {
         clearTimeout(call.timeout);
     }
 
+    if (reconnectTimers.has(call.caller)) {
+        clearTimeout(reconnectTimers.get(call.caller));
+        reconnectTimers.delete(call.caller);
+    }
+
+    if (reconnectTimers.has(call.callee)) {
+        clearTimeout(reconnectTimers.get(call.callee));
+        reconnectTimers.delete(call.callee);
+    }
+
     userActiveCall.delete(call.caller);
     userActiveCall.delete(call.callee);
     activeCalls.delete(callId);
@@ -51,31 +64,64 @@ function cleanupCall(callId) {
 }
 
 // ============================================================
-// FIND DIRECT CHAT BETWEEN TWO USERS
-async function findDirectChatId(userA, userB) {
-    try {
-        const chats = await Chat.findAll({
-            where: { chat_type: "DIRECT", },
+// CREATE CALL MESSAGE IN CHAT
+async function createCallMessage(io, { chatId, callerId, callType, status, duration }) {
+    if (!chatId) return;
 
+    try {
+        const contentJson = JSON.stringify({
+            callType: callType || "AUDIO",
+            status: status || "MISSED",
+            duration: duration || 0,
+        });
+
+        const newMessage = await Message.create({
+            chat_id: chatId,
+            sender_id: callerId,
+            type: "CALL",
+            content: contentJson,
+            status: "SENT",
+        });
+
+        const fullMessage = await Message.findByPk(newMessage.id, {
             include: [
                 {
                     model: User,
-                    as: "participants",
-                    attributes: ["phone_number"],
-                    through: { attributes: [], },
+                    as: "sender",
+                    attributes: ["phone_number", "display_name", "avatar_url"],
                 },
             ],
         });
 
-        const match = chats.find((chat) => {
-            const ids = chat.participants.map(
-                (participant) => participant.phone_number
-            );
+        await Chat.update({ updated_at: new Date() }, { where: { id: chatId } });
 
-            return (ids.length === 2 && ids.includes(userA) && ids.includes(userB));
+        if (io) {
+            io.to(`chat:${chatId}`).emit("receiveMessage", fullMessage);
+            io.to(`chat:${chatId}`).emit("newMessage", fullMessage);
+        }
+    } catch (err) {
+        console.error("createCallMessage error:", err.message);
+    }
+}
+
+// ============================================================
+// FIND DIRECT CHAT BETWEEN TWO USERS
+async function findDirectChatId(userA, userB) {
+    try {
+        const { ChatParticipant } = require("../db/db");
+        const participants = await ChatParticipant.findAll({
+            where: { user_id: [userA, userB] },
+            attributes: ["chat_id", "user_id"],
         });
 
-        return match ? match.id : null;
+        const chatCounts = {};
+        for (const p of participants) {
+            chatCounts[p.chat_id] = (chatCounts[p.chat_id] || 0) + 1;
+            if (chatCounts[p.chat_id] === 2) {
+                return p.chat_id;
+            }
+        }
+        return null;
     } catch (err) {
         console.error("findDirectChatId error:", err.message);
         return null;
@@ -109,8 +155,8 @@ async function createMissedCallNotification({
 
 // ============================================================
 // FINALIZE CALL DATABASE ROW
-async function finalizeCallRow(call, status) {
-    if (!call.dbId) {
+async function finalizeCallRow(io, call, status) {
+    if (!call) {
         return;
     }
 
@@ -125,14 +171,16 @@ async function finalizeCallRow(call, status) {
         )
             : null;
 
-        await Call.update(
-            {
-                status,
-                ended_at: endedAt,
-                duration,
-            },
-            { where: { id: call.dbId, }, }
-        );
+        if (call.dbId) {
+            await Call.update(
+                {
+                    status,
+                    ended_at: endedAt,
+                    duration,
+                },
+                { where: { id: call.dbId, }, }
+            );
+        }
 
         if (status === "MISSED") {
             await createMissedCallNotification({
@@ -142,19 +190,99 @@ async function finalizeCallRow(call, status) {
                 callDbId: call.dbId,
             });
         }
+
+        // Create or update call message in chat history
+        if (call.messageDbId) {
+            try {
+                const contentJson = JSON.stringify({
+                    callType: call.callType,
+                    status,
+                    duration: duration || 0,
+                });
+                await Message.update(
+                    { content: contentJson },
+                    { where: { id: call.messageDbId } }
+                );
+                const updatedMsg = await Message.findByPk(call.messageDbId, {
+                    include: [
+                        {
+                            model: User,
+                            as: "sender",
+                            attributes: ["phone_number", "display_name", "avatar_url"],
+                        },
+                    ],
+                });
+                if (io && call.chatId && updatedMsg) {
+                    io.to(`chat:${call.chatId}`).emit("updateMessage", updatedMsg);
+                    io.to(`chat:${call.chatId}`).emit("receiveMessage", updatedMsg);
+                }
+            } catch (err) {
+                console.error("finalizeCallRow message update error:", err.message);
+            }
+        } else if (call.chatId) {
+            await createCallMessage(io, {
+                chatId: call.chatId,
+                callerId: call.caller,
+                callType: call.callType,
+                status,
+                duration: duration || 0,
+            });
+        }
     } catch (err) {
         console.error("finalizeCallRow error:", err.message);
     }
 }
+
+
 
 // ============================================================
 // REGISTER CALL HANDLERS
 function registerCallHandlers(io, socket) {
     const me = socket.user.phone_number;
 
+    // Check if user reconnected after tab refresh during active call
+    if (reconnectTimers.has(me)) {
+        clearTimeout(reconnectTimers.get(me));
+        reconnectTimers.delete(me);
+
+        const activeCall = getCallFor(me);
+        if (activeCall && activeCall.status === "ACCEPTED") {
+            const other = otherPartyOf(activeCall, me);
+            relayToUser(io, me, other, "peerReconnected", { userId: me, callId: activeCall.callId });
+
+            socket.emit("activeCallState", {
+                callId: activeCall.callId,
+                caller: activeCall.caller,
+                callee: activeCall.callee,
+                callType: activeCall.callType,
+                status: activeCall.status,
+                chatId: activeCall.chatId,
+                otherParticipant: other,
+                connectedAt: activeCall.acceptedAt ? new Date(activeCall.acceptedAt).getTime() : Date.now(),
+            });
+        }
+    }
+
+    socket.on("getCallState", () => {
+        const activeCall = getCallFor(me);
+        if (activeCall && activeCall.status === "ACCEPTED") {
+            const other = otherPartyOf(activeCall, me);
+            socket.emit("activeCallState", {
+                callId: activeCall.callId,
+                caller: activeCall.caller,
+                callee: activeCall.callee,
+                callType: activeCall.callType,
+                status: activeCall.status,
+                chatId: activeCall.chatId,
+                otherParticipant: other,
+                connectedAt: activeCall.acceptedAt ? new Date(activeCall.acceptedAt).getTime() : Date.now(),
+            });
+        }
+    });
+
     // ========================================================
     // CALL USER
-    socket.on("callUser", async ({ to, callType }) => {
+    socket.on("callUser", async ({ to, callType, chatId }) => {
         try {
 
             if (!to) {
@@ -186,14 +314,30 @@ function registerCallHandlers(io, socket) {
                 return socket.emit("errorEvent", { error: "User not found", });
             }
 
+            // Check if user is blocked in either direction
+            const isBlocked = await BlockedUser.findOne({
+                where: {
+                    [Op.or]: [
+                        { blocker: me, blocked: to },
+                        { blocker: to, blocked: me },
+                    ],
+                },
+            });
+
+            if (isBlocked) {
+                return socket.emit("errorEvent", {
+                    error: "Cannot place call. Communication between these users is blocked.",
+                });
+            }
+
             const calleeRoom = io.sockets.adapter.rooms.get(`user:${to}`);
             const calleeOnline = calleeRoom && calleeRoom.size > 0;
 
             if (!calleeOnline) {
-                const chat_id = await findDirectChatId(
+                const chat_id = chatId || (await findDirectChatId(
                     me,
                     to
-                );
+                ));
 
                 try {
                     const dbCall = await Call.create({
@@ -214,6 +358,17 @@ function registerCallHandlers(io, socket) {
                         callDbId: dbCall.id,
                     });
 
+                    if (chat_id) {
+                        await createCallMessage(io, {
+                            chatId: chat_id,
+                            callerId: me,
+                            callType: finalCallType,
+                            status: "MISSED",
+                            duration: 0,
+                        });
+                    }
+
+
                 } catch (error) {
                     console.error("Offline-call logging error:", error.message);
                 }
@@ -223,10 +378,10 @@ function registerCallHandlers(io, socket) {
 
             // =================================================
             // CREATE IN-MEMORY CALL
-            const chat_id = await findDirectChatId(
+            const chat_id = chatId || (await findDirectChatId(
                 me,
                 to
-            );
+            ));
 
             const callId = crypto.randomUUID();
 
@@ -242,6 +397,7 @@ function registerCallHandlers(io, socket) {
                 dbId: null,
                 chatId: chat_id,
             };
+
 
             // Store immediately
             activeCalls.set(callId, call);
@@ -280,6 +436,19 @@ function registerCallHandlers(io, socket) {
                     return;
                 }
 
+                // Emit to callee (to)
+                relayToUser(
+                    io,
+                    me,
+                    to,
+                    "rejectCall",
+                    {
+                        callId,
+                        reason: "timeout",
+                    }
+                );
+
+                // Emit to caller (me)
                 relayToUser(
                     io,
                     to,
@@ -291,11 +460,15 @@ function registerCallHandlers(io, socket) {
                     }
                 );
 
-                await finalizeCallRow(call, "MISSED");
+                await finalizeCallRow(io, call, "MISSED");
                 cleanupCall(callId);
             },
                 RING_TIMEOUT_MS
             );
+
+
+            // Fetch caller user info
+            const callerUser = await User.findByPk(me);
 
             // =================================================
             // SEND INCOMING CALL
@@ -307,6 +480,11 @@ function registerCallHandlers(io, socket) {
                 {
                     callType: finalCallType,
                     callId,
+                    caller: {
+                        phone_number: me,
+                        display_name: callerUser?.display_name || me,
+                        avatar_url: callerUser?.avatar_url || null,
+                    },
                 }
             );
 
@@ -347,6 +525,46 @@ function registerCallHandlers(io, socket) {
                     { status: "ACCEPTED", },
                     { where: { id: call.dbId, }, }
                 );
+            }
+
+            // Create initial ongoing call message in chat thread
+            if (call.chatId) {
+                try {
+                    const contentJson = JSON.stringify({
+                        callType: call.callType || "AUDIO",
+                        status: "ACCEPTED",
+                        duration: 0,
+                    });
+
+                    const newMessage = await Message.create({
+                        chat_id: call.chatId,
+                        sender_id: call.caller,
+                        type: "CALL",
+                        content: contentJson,
+                        status: "SENT",
+                    });
+
+                    call.messageDbId = newMessage.id;
+
+                    const fullMessage = await Message.findByPk(newMessage.id, {
+                        include: [
+                            {
+                                model: User,
+                                as: "sender",
+                                attributes: ["phone_number", "display_name", "avatar_url"],
+                            },
+                        ],
+                    });
+
+                    await Chat.update({ updated_at: new Date() }, { where: { id: call.chatId } });
+
+                    if (io) {
+                        io.to(`chat:${call.chatId}`).emit("receiveMessage", fullMessage);
+                        io.to(`chat:${call.chatId}`).emit("newMessage", fullMessage);
+                    }
+                } catch (err) {
+                    console.error("Failed to create initial ongoing call message:", err);
+                }
             }
 
             relayToUser(
@@ -393,9 +611,10 @@ function registerCallHandlers(io, socket) {
                 }
             );
 
-            await finalizeCallRow(call, "REJECTED");
+            await finalizeCallRow(io, call, "REJECTED");
 
             cleanupCall(call.callId);
+
 
         } catch (err) {
             console.error("rejectCall error:", err.message);
@@ -414,12 +633,12 @@ function registerCallHandlers(io, socket) {
         const call = getCallFor(me);
 
         if (
-            !call || call.status !== "ACCEPTED" || otherPartyOf(
+            !call || (call.status !== "ACCEPTED" && call.status !== "RINGING") || otherPartyOf(
                 call,
                 me
             ) !== to
         ) {
-            return socket.emit("errorEvent", { error: "No accepted call with this user", });
+            return socket.emit("errorEvent", { error: "No active or ringing call with this user", });
         }
 
         relayToUser(
@@ -445,12 +664,12 @@ function registerCallHandlers(io, socket) {
         const call = getCallFor(me);
 
         if (
-            !call || call.status !== "ACCEPTED" || otherPartyOf(
+            !call || (call.status !== "ACCEPTED" && call.status !== "RINGING") || otherPartyOf(
                 call,
                 me
             ) !== to
         ) {
-            return socket.emit("errorEvent", { error: "No accepted call with this user", });
+            return socket.emit("errorEvent", { error: "No active or ringing call with this user", });
         }
 
         relayToUser(
@@ -476,12 +695,12 @@ function registerCallHandlers(io, socket) {
         const call = getCallFor(me);
 
         if (
-            !call || call.status !== "ACCEPTED" || otherPartyOf(
+            !call || (call.status !== "ACCEPTED" && call.status !== "RINGING") || otherPartyOf(
                 call,
                 me
             ) !== to
         ) {
-            return socket.emit("errorEvent", { error: "No accepted call with this user", });
+            return socket.emit("errorEvent", { error: "No active or ringing call with this user", });
         }
 
         relayToUser(
@@ -508,12 +727,12 @@ function registerCallHandlers(io, socket) {
         const call = getCallFor(me);
 
         if (
-            !call || call.status !== "ACCEPTED" || otherPartyOf(
+            !call || (call.status !== "ACCEPTED" && call.status !== "RINGING") || otherPartyOf(
                 call,
                 me
             ) !== to
         ) {
-            return socket.emit("errorEvent", { error: "No accepted call with this user", });
+            return socket.emit("errorEvent", { error: "No active or ringing call with this user", });
         }
 
         relayToUser(
@@ -540,12 +759,12 @@ function registerCallHandlers(io, socket) {
         const call = getCallFor(me);
 
         if (
-            !call || call.status !== "ACCEPTED" || otherPartyOf(
+            !call || (call.status !== "ACCEPTED" && call.status !== "RINGING") || otherPartyOf(
                 call,
                 me
             ) !== to
         ) {
-            return socket.emit("errorEvent", { error: "No accepted call with this user", });
+            return socket.emit("errorEvent", { error: "No active or ringing call with this user", });
         }
 
         relayToUser(
@@ -593,6 +812,7 @@ function registerCallHandlers(io, socket) {
             const finalStatus = call.status === "ACCEPTED" ? "ENDED" : "MISSED";
 
             await finalizeCallRow(
+                io,
                 call,
                 finalStatus
             );
@@ -621,6 +841,51 @@ async function handleCallDisconnect(
 
     const other = otherPartyOf(call, userId);
 
+    // If active call (ACCEPTED), set 8s grace period for tab refresh / reconnect
+    if (call.status === "ACCEPTED") {
+        if (reconnectTimers.has(userId)) {
+            return;
+        }
+
+        relayToUser(
+            io,
+            userId,
+            other,
+            "peerReconnecting",
+            {
+                callId: call.callId,
+                userId,
+            }
+        );
+
+        const timer = setTimeout(async () => {
+            reconnectTimers.delete(userId);
+            // User did not reconnect within grace period (actually closed tab / left)
+            relayToUser(
+                io,
+                userId,
+                other,
+                "endCall",
+                {
+                    callId: call.callId,
+                    reason: "peer disconnected",
+                }
+            );
+
+            await finalizeCallRow(
+                io,
+                call,
+                "ENDED"
+            );
+
+            cleanupCall(call.callId);
+        }, RECONNECT_GRACE_PERIOD_MS);
+
+        reconnectTimers.set(userId, timer);
+        return;
+    }
+
+    // For non-accepted calls (e.g. RINGING when tab closed): end immediately
     relayToUser(
         io,
         userId,
@@ -632,15 +897,15 @@ async function handleCallDisconnect(
         }
     );
 
-    const finalStatus = call.status === "ACCEPTED" ? "ENDED" : "MISSED";
-
     await finalizeCallRow(
+        io,
         call,
-        finalStatus
+        "MISSED"
     );
 
     cleanupCall(call.callId);
 }
+
 
 
 module.exports = { registerCallHandlers, handleCallDisconnect, };

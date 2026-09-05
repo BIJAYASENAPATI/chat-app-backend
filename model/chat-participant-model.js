@@ -16,9 +16,18 @@ module.exports = (sequelize, DataTypes) => {
       is_muted: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, },
       is_archived: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, },
       is_pinned: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, },
+      is_favourite: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, },
       pinned_until: { type: DataTypes.DATE, allowNull: true, },
+
       mute_until: { type: DataTypes.DATE, allowNull: true, },
       last_read_message_id: { type: DataTypes.INTEGER, allowNull: true, defaultValue: null, },
+      is_left: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, },
+      left_at: { type: DataTypes.DATE, allowNull: true, },
+      last_read_message_id: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+        defaultValue: null,
+      },
     },
     {
       tableName: "chat_participants",
@@ -35,6 +44,11 @@ module.exports = (sequelize, DataTypes) => {
   ChatParticipant.associate = (models) => {
     ChatParticipant.belongsTo(models.Chat, { foreignKey: "chat_id", onDelete: "CASCADE" });
     ChatParticipant.belongsTo(models.User, { foreignKey: "user_id", onDelete: "CASCADE" });
+    ChatParticipant.belongsTo(models.Message, {
+      foreignKey: "last_read_message_id",
+      as: "lastReadMessage",
+      constraints: false,
+    });
   };
 
   return ChatParticipant;

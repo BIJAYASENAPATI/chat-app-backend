@@ -53,19 +53,36 @@ module.exports = (sequelize, DataTypes) => {
     {
       tableName: "users",
       timestamps: true,
-      // Never send the password hash back in API responses
       defaultScope: {
         attributes: {
           exclude: [
             "password",
             "verification_token",
+            "verification_expires",
             "verification_attempts",
+            "fcm_token",
+            "moderation_reason",
+            "moderated_by",
+            "moderated_at",
           ],
         },
       },
       scopes: {
         withPassword: {
           attributes: { include: ["password"] },
+        },
+        withFullDetails: {
+          attributes: {
+            include: [
+              "verification_token",
+              "verification_expires",
+              "verification_attempts",
+              "fcm_token",
+              "moderation_reason",
+              "moderated_by",
+              "moderated_at",
+            ],
+          },
         },
       },
       indexes: [

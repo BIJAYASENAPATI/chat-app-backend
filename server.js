@@ -13,18 +13,32 @@ const { generalLimiter, } = require("./middleware/rateLimiter");
 
 const app = express();
 
-// HELMET
-app.use(helmet());
-
 // CORS 
 const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:5173";
+const allowedOrigins = [
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+  "http://localhost:5174",
+  "http://127.0.0.1:5174",
+  FRONTEND_URL
+];
 
 app.use(
   cors({
-    origin: FRONTEND_URL,
+    origin: (origin, callback) => {
+      const isLocalNetwork = /^http:\/\/(192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$/.test(origin);
+      if (!origin || allowedOrigins.includes(origin) || isLocalNetwork) {
+        callback(null, true);
+      } else {
+        callback(new Error("Not allowed by CORS"));
+      }
+    },
     credentials: true,
   })
 );
+
+// HELMET
+app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
 app.use(express.json());
 app.use(generalLimiter);
 
@@ -47,7 +61,11 @@ const callRoutes = require("./router/call");
 const reportRouter = require("./router/report");
 const adminReportRouter = require("./router/admin-report");
 const adminModerationRouter = require("./router/admin-moderation");
+const adminAuditRouter = require("./router/admin-audit");
 const warningRouter = require("./router/warning");
+const contactRoutes = require("./router/contact");
+const adminSettingsRouter = require("./router/admin-settings");
+const maintenanceCheck = require("./middleware/maintenanceCheck");
 
 
 // PUBLIC HEALTH ROUTE
@@ -56,20 +74,25 @@ app.get("/", (req, res) => {
 });
 
 
+// SYSTEM & ADMIN SETTINGS ROUTE
+app.use("/api", adminSettingsRouter);              // /api/system/status, /api/admin/settings
+
 // API ROUTES
 app.use("/auth", authRoutes);              // /auth/signup, /auth/login
-app.use("/api/chats", chatRoutes);         // /api/chats, /api/chats/:id, /api/chats/:id/participants
-app.use("/api/messages", messageRoutes);   // /api/messages (GET/POST), /api/messages/:id (GET/PATCH/DELETE)
-app.use("/upload", uploadRoutes);          // /upload/profile
-app.use("/friend-request", friendRequestRoutes); // POST/GET /friend-request, PUT .../:id/accept|reject, DELETE .../:id
-app.use("/conversation", conversationRoutes);    // POST/GET /conversation, GET /conversation/:id (DIRECT chats only)
-app.use("/forward", forwardRoutes);              // POST /forward
-app.use("/notifications", notificationRoutes);
-app.use("/block", blockRoutes);
-app.use("/api/calls", callRoutes);
+app.use("/api/chats", maintenanceCheck, chatRoutes);         // /api/chats, /api/chats/:id
+app.use("/api/messages", maintenanceCheck, messageRoutes);   // /api/messages
+app.use("/upload", maintenanceCheck, uploadRoutes);          // /upload/profile
+app.use("/friend-request", maintenanceCheck, friendRequestRoutes);
+app.use("/conversation", maintenanceCheck, conversationRoutes);
+app.use("/forward", maintenanceCheck, forwardRoutes);
+app.use("/notifications", maintenanceCheck, notificationRoutes);
+app.use("/block", maintenanceCheck, blockRoutes);
+app.use("/api/calls", maintenanceCheck, callRoutes);
+app.use("/api/contacts", maintenanceCheck, contactRoutes);
 app.use("/", userRoutes);
 app.use("/reports", reportRouter);
 app.use("/admin/reports", adminReportRouter);
+app.use("/admin/audit-logs", adminAuditRouter);
 app.use("/admin", adminModerationRouter);
 app.use("/warnings", warningRouter);
 

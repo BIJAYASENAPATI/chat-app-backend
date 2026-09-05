@@ -57,6 +57,20 @@ const authN = async (req, res, next) => {
       return res.status(401).json({ message: "User no longer exists", });
     }
 
+    // ====================================================
+    // 3b. CHECK IF SESSIONS ARE REVOKED (LOGOUT ALL CHECK)
+    const { RefreshToken } = require("../db/db");
+    const activeSessionCount = await RefreshToken.count({
+      where: {
+        user_id: user.phone_number,
+        revoked_at: null,
+      },
+    });
+
+    if (activeSessionCount === 0) {
+      return res.status(401).json({ message: "Session revoked. Please log in again.", code: "SESSION_REVOKED" });
+    }
+
 
     // ====================================================
     // 4. CHECK LEGACY is_active
@@ -69,7 +83,12 @@ const authN = async (req, res, next) => {
     // ====================================================
     // 5. CHECK PERMANENT BAN
     if (user.account_status === "BANNED") {
-      return res.status(403).json({ error: "Your account has been banned", });
+      return res.status(403).json({
+        error: "Your account has been banned",
+        code: "ACCOUNT_BANNED",
+        message: "Your account has been banned.",
+        reason: user.moderation_reason,
+      });
     }
 
 
@@ -87,7 +106,11 @@ const authN = async (req, res, next) => {
       if (!user.suspended_until) {
         return res.status(403).json({
           error: "Your account is temporarily suspended",
+          code: "ACCOUNT_SUSPENDED",
+          message: "Your account is temporarily suspended.",
+          reason: user.moderation_reason,
           suspended_until: null,
+          suspendedUntil: null,
         });
       }
 
@@ -100,7 +123,11 @@ const authN = async (req, res, next) => {
       if (suspendedUntil > now) {
         return res.status(403).json({
           error: "Your account is temporarily suspended",
+          code: "ACCOUNT_SUSPENDED",
+          message: "Your account is temporarily suspended.",
+          reason: user.moderation_reason,
           suspended_until: user.suspended_until,
+          suspendedUntil: user.suspended_until,
         });
       }
 

@@ -9,6 +9,8 @@ const { strictLimiter, } = require("../middleware/rateLimiter");
 const authN = require("../middleware/authN");
 const validate = require("../middleware/validate");
 const validators = require("../middleware/validators");
+const { getIO } = require("../socket");
+const { emitNewNotification } = require("../socket/notificationEvents");
 
 router.use(authN);
 
@@ -86,12 +88,17 @@ router.post("/", strictLimiter,
       try {
         const senderUser = await User.findByPk(sender);
 
-        await Notification.create({
+        const notif = await Notification.create({
           user_id: receiver,
           type: "FRIEND_REQUEST",
           body: `${senderUser?.display_name || sender} sent you a friend request`,
           is_read: false,
         });
+
+        try {
+          const io = getIO();
+          emitNewNotification(io, receiver, notif.toJSON ? notif.toJSON() : notif);
+        } catch (sErr) {}
 
       } catch (notifyError) {
         console.error("FRIEND_REQUEST notification error:", notifyError.message);
@@ -119,8 +126,8 @@ router.get("/", async (req, res) => {
     const requests = await FriendRequest.findAll({
       where,
       include: [
-        { model: User, as: "senderUser", attributes: ["phone_number", "display_name", "avatar_url"] },
-        { model: User, as: "receiverUser", attributes: ["phone_number", "display_name", "avatar_url"] },
+        { model: User, as: "senderUser", attributes: ["phone_number", "display_name", "avatar_url", "status_bio"] },
+        { model: User, as: "receiverUser", attributes: ["phone_number", "display_name", "avatar_url", "status_bio"] },
       ],
       order: [["createdAt", "DESC"]],
     });
@@ -167,12 +174,17 @@ router.put("/:id/accept", async (req, res) => {
     try {
       const accepter = await User.findByPk(request.receiver);
 
-      await Notification.create({
+      const notif = await Notification.create({
         user_id: request.sender,
         type: "FRIEND_REQUEST_ACCEPTED",
         body: `${accepter?.display_name || request.receiver} accepted your friend request`,
         is_read: false,
       });
+
+      try {
+        const io = getIO();
+        emitNewNotification(io, request.sender, notif.toJSON ? notif.toJSON() : notif);
+      } catch (sErr) {}
 
     } catch (notifyError) {
       console.error("FRIEND_REQUEST_ACCEPTED notification error:", notifyError.message);

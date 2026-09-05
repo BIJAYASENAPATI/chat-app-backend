@@ -427,6 +427,14 @@ router.post("/login", strictLimiter,
         return res.status(400).json({ error: "Invalid phone number/email or password", });
       }
 
+      // Maintenance Mode enforcement during login
+      if (global.systemSettings?.maintenance_mode && user.system_role !== "SYSTEM_ADMIN") {
+        return res.status(503).json({
+          error: "MAINTENANCE_MODE",
+          message: "System is currently under maintenance. Access is restricted to administrators.",
+        });
+      }
+
       if (user.is_active === false) {
         return res.status(403).json({ error: "This account has been disabled", });
       }
@@ -486,6 +494,37 @@ router.post("/login", strictLimiter,
         }
       }
 
+      // ============================================================
+      // SINGLE SESSION PER USER: CHECK IF CURRENTLY ONLINE ON AN OPEN BROWSER
+      let isActuallyOnline = false;
+      try {
+        const { getIO } = require("../socket");
+        const io = getIO();
+        if (io) {
+          const userRoom = io.sockets.adapter.rooms.get(`user:${user.phone_number}`);
+          isActuallyOnline = Boolean(userRoom && userRoom.size > 0);
+        }
+      } catch (_) { }
+
+      // If the browser IS CURRENTLY OPEN and user is actively connected:
+      if (isActuallyOnline) {
+        return res.status(403).json({
+          error: "You are already logged in on another device/browser. Please logout first before logging in.",
+          code: "ALREADY_LOGGED_IN",
+        });
+      }
+
+      // If browser IS NOT OPEN: Clean up previous sessions and log in
+      await RefreshToken.update(
+        { revoked_at: new Date() },
+        {
+          where: {
+            user_id: user.phone_number,
+            revoked_at: null,
+          },
+        }
+      );
+
       await user.update({
         is_online: true,
         last_seen: new Date(),
@@ -500,6 +539,14 @@ router.post("/login", strictLimiter,
         accessToken,
         refreshToken,
         expiresIn: ACCESS_TOKEN_EXPIRES_IN,
+        user: {
+          phone_number: user.phone_number,
+          display_name: user.display_name,
+          email: user.email,
+          system_role: user.system_role,
+          avatar_url: user.avatar_url,
+          account_status: user.account_status,
+        },
       });
 
     } catch (error) {
@@ -688,8 +735,14 @@ router.post("/logout",
     try {
       const tokenHash = hashToken(req.body.refreshToken);
 
+      const existingToken = await RefreshToken.findOne({
+        where: { token_hash: tokenHash },
+      });
+
+      const userId = existingToken?.user_id;
+
       await RefreshToken.update(
-        { revoked_at: new Date(), },
+        { revoked_at: new Date() },
         {
           where: {
             token_hash: tokenHash,
@@ -698,12 +751,67 @@ router.post("/logout",
         }
       );
 
-      return res.status(200).json({ message: "Logged out", });
+      if (userId) {
+        await RefreshToken.update(
+          { revoked_at: new Date() },
+          {
+            where: {
+              user_id: userId,
+              revoked_at: null,
+            },
+          }
+        );
+
+        await User.update(
+          { is_online: false, last_seen: new Date() },
+          { where: { phone_number: userId } }
+        );
+      }
+
+      return res.status(200).json({ message: "Logged out" });
     } catch (error) {
-      return res.status(500).json({ error: error.message, });
+      return res.status(500).json({ error: error.message });
     }
   }
 );
+
+
+// ============================================================
+// POST /auth/logout-all
+router.post("/logout-all", authN, async (req, res) => {
+  try {
+    const userId = req.user.phone_number;
+
+    await RefreshToken.update(
+      { revoked_at: new Date() },
+      {
+        where: {
+          user_id: userId,
+          revoked_at: null,
+        },
+      }
+    );
+
+    // Disconnect all active WebSockets across Chrome, Incognito, Postman, Mobile, etc.
+    try {
+      const { getIO } = require("../socket");
+      const io = getIO();
+      if (io) {
+        io.to(`user:${userId}`).emit("sessionRevoked", {
+          message: "You have been logged out from all devices.",
+        });
+        io.in(`user:${userId}`).disconnectSockets(true);
+      }
+    } catch (socketErr) {
+      // Socket server may not be initialized in standalone unit tests
+    }
+
+    return res.status(200).json({ message: "Logged out from all devices" });
+  } catch (error) {
+    console.error("POST /auth/logout-all error:", error);
+    return res.status(500).json({ error: error.message });
+  }
+});
 
 
 // ============================================================
@@ -871,7 +979,10 @@ router.post("/reset-password", strictLimiter,
       });
 
       if (!resetToken) {
-        return res.status(400).json({ error: "Invalid or already used reset token", });
+        return res.status(400).json({
+          code: "INVALID_RESET_TOKEN",
+          error: "This password reset link is invalid or has already been used. Please request a new reset link.",
+        });
       }
 
       if (new Date(resetToken.expires_at) <= new Date()) {
@@ -879,7 +990,10 @@ router.post("/reset-password", strictLimiter,
           used_at: new Date(),
         });
 
-        return res.status(400).json({ error: "Reset token has expired", });
+        return res.status(400).json({
+          code: "RESET_TOKEN_EXPIRED",
+          error: "This password reset link has expired. Please request a new reset link.",
+        });
       }
 
       const user = await User
@@ -887,7 +1001,10 @@ router.post("/reset-password", strictLimiter,
         .findByPk(resetToken.user_id);
 
       if (!user) {
-        return res.status(400).json({ error: "Invalid reset token", });
+        return res.status(400).json({
+          code: "INVALID_RESET_TOKEN",
+          error: "User associated with this reset link was not found.",
+        });
       }
 
       if (user.is_active === false) {
